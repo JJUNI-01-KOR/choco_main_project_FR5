@@ -33,6 +33,7 @@ class StackTest(Node):
     def __init__(self):
         super().__init__('stack_test')
         self.declare_parameter('layers', 1)
+        self.declare_parameter('use_camera', False)   # true 면 벨트 끝에서 D435 로 위치 보정
         self.declare_parameter('dry_run', False)
         self.declare_parameter('fake_conveyor', False)
         self.declare_parameter('ip', DEFAULT_IP)
@@ -69,6 +70,47 @@ class StackTest(Node):
         return got and not self.estop.is_set()
 
 
+def make_corrector(node, pts, log):
+    """use_camera:=true 면 벨트 끝 보정 함수를 만든다. 아니면 None (티칭값만 사용).
+
+    단독 시험용으로 여기서 D435 를 직접 연다. 전체 시스템에서는 vision_node 가 맡는다.
+    """
+    if not node.get_parameter('use_camera').value:
+        return None
+    import numpy as np
+    import pyrealsense2 as rs
+    from fr5_vision.conv_end_locator import correct
+
+    pipe = rs.pipeline()
+    cfg = rs.config()
+    cfg.enable_stream(rs.stream.color, 848, 480, rs.format.bgr8, 30)
+    pipe.start(cfg)
+    target = pts['CONV_END_TARGET_PX']
+    mm_per_px = float(pts['CONV_END_MM_PER_PX'])
+    sign_x = float(pts.get('CONV_END_SIGN_X', 1))
+    sign_y = float(pts.get('CONV_END_SIGN_Y', -1))
+    limit = float(pts.get('CONV_END_MAX_FIX_MM', 15.0))
+    log('D435 벨트 끝 보정 사용')
+
+    def correct_pick():
+        time.sleep(0.3)                     # 로봇이 멈춘 뒤 흔들림이 가라앉을 시간
+        for _ in range(15):                 # 버퍼에 남은 옛 프레임 버리기
+            pipe.wait_for_frames()
+        img = np.asanyarray(pipe.wait_for_frames().get_color_frame().get_data())
+        fix = correct(img, target, mm_per_px, sign_x=sign_x, sign_y=sign_y)
+        if fix is None:
+            return None
+        dx, dy, drz = fix
+        if abs(dx) > limit or abs(dy) > limit:
+            log(f'보정값이 너무 큼 ({dx:.1f}, {dy:.1f}) mm → 무시하고 티칭값 사용')
+            return None
+        if not pts.get('CONV_END_USE_YAW', False):
+            drz = 0.0
+        return dx, dy, drz
+
+    return correct_pick
+
+
 def run(node):
     log = node.get_logger().info
     layers = node.get_parameter('layers').value
@@ -81,7 +123,8 @@ def run(node):
     robot.connect()
 
     arrange = ConvArrange(robot, pts, wait_arrived=node.wait_arrived,
-                          stop_conveyor=lambda: node.conveyor('X'), log=log)
+                          stop_conveyor=lambda: node.conveyor('X'),
+                          correct_pick=make_corrector(node, pts, log), log=log)
 
     # 벨트 위 이동 거리: 놓는 점과 끝단 집는 점의 x 차이
     travel_mm = abs(pts.pose('P_CONV_PLACE')[0] - pts.pose('P_CONV_END_PICK')[0])

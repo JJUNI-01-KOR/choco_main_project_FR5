@@ -63,3 +63,9 @@ conveyor:
   ARRIVE_TIMEOUT: 8.0       # 실측 4.4초 (11/23, 약 51 mm/s) x 1.5 + 1초
   MAX_GRIP_RETRY: 2
   GRIP_OPEN_CONV_PCT: 95    # 벨트 끝에서 집을 때 벌림 (41.8 mm, 여유 한쪽 8.4 mm)
+  CONV_END_TARGET_PX: [455.6, 212.3]   # 11/23 6회 평균, P_CONV_END_WAIT 에서 848x480
+  CONV_END_MM_PER_PX: 0.3807           # 큐브 25 mm = 65.7 px
+  CONV_END_SIGN_X: 1         # 화면 오른쪽 = base +x (11/23 확인)
+  CONV_END_SIGN_Y: -1        # 화면 아래쪽 = base -y (11/23 확인)
+  CONV_END_USE_YAW: false    # 회전 보정은 방향 확인 후 켠다
+  CONV_END_MAX_FIX_MM: 15    # 이보다 큰 보정값은 무시
