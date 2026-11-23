@@ -1,0 +1,169 @@
+"""벨트 끝 집기 + 탑 쌓기 단독 시험 (카메라 보정 없이, 티칭값만으로).
+
+사용법
+  # 로봇 없이 흐름만 확인
+  ros2 run fr5_task stack_test --ros-args -p dry_run:=true -p fake_conveyor:=true
+
+  # 실물: conveyor_node를 먼저 켜고, 큐브는 사람이 벨트 시작에 올린다
+  ros2 run fr5_conveyor conveyor_node
+  ros2 run fr5_task stack_test --ros-args -p layers:=1
+
+매 큐브마다 Enter를 누르면 벨트가 돌고, 끝단에서 멈춘 큐브를 집어 탑에 쌓는다.
+벨트 가동부터 도착까지 걸린 시간으로 벨트 속도도 같이 계산해 보여준다.
+결과는 records/날짜.csv 에 한 줄씩 남긴다 (Git 제외 폴더).
+남길 시험 결과는 docs/tests/data/T-NN_*.csv 로 복사해서 커밋한다.
+"""
+import csv
+import os
+import threading
+import time
+from datetime import datetime
+
+import rclpy
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from std_msgs.msg import Bool, String
+
+from .conv_arrange import ConvArrange
+from .points import Points
+from .robot_io import DEFAULT_IP, EStop, RobotError, RobotIO
+
+
+class StackTest(Node):
+    def __init__(self):
+        super().__init__('stack_test')
+        self.declare_parameter('layers', 1)
+        self.declare_parameter('dry_run', False)
+        self.declare_parameter('fake_conveyor', False)
+        self.declare_parameter('ip', DEFAULT_IP)
+        self.declare_parameter('points_file', '')
+        self.declare_parameter('home_first', True)
+
+        self.arrived = threading.Event()
+        self.estop = threading.Event()
+        self.t_start = 0.0      # 벨트 가동(S) 시각
+        self.t_arrive = 0.0     # 끝단 도착 시각
+        self.robot = None
+
+        self.cmd_pub = self.create_publisher(String, '/conveyor/cmd', 10)
+        self.create_subscription(Bool, '/conveyor/sensor', self.on_sensor, 10)
+        self.create_subscription(Bool, '/emergency_stop', self.on_estop, 10)
+
+    def on_sensor(self, msg):
+        if msg.data and not self.arrived.is_set():
+            self.t_arrive = time.monotonic()
+            self.arrived.set()
+
+    def on_estop(self, msg):
+        if msg.data:
+            self.estop.set()
+            self.arrived.set()          # 기다리는 중이면 깨운다
+            if self.robot is not None:
+                self.robot.stop()
+
+    def conveyor(self, cmd):
+        self.cmd_pub.publish(String(data=cmd))
+
+    def wait_arrived(self, timeout):
+        got = self.arrived.wait(timeout)
+        return got and not self.estop.is_set()
+
+
+def run(node):
+    log = node.get_logger().info
+    layers = node.get_parameter('layers').value
+    dry_run = node.get_parameter('dry_run').value
+    fake = node.get_parameter('fake_conveyor').value
+    pts = Points(node.get_parameter('points_file').value or None)
+
+    robot = RobotIO(pts, ip=node.get_parameter('ip').value, dry_run=dry_run, log=log)
+    node.robot = robot
+    robot.connect()
+
+    arrange = ConvArrange(robot, pts, wait_arrived=node.wait_arrived,
+                          stop_conveyor=lambda: node.conveyor('X'), log=log)
+
+    # 벨트 위 이동 거리: 놓는 점과 끝단 집는 점의 x 차이
+    travel_mm = abs(pts.pose('P_CONV_PLACE')[0] - pts.pose('P_CONV_END_PICK')[0])
+
+    if node.get_parameter('home_first').value:
+        robot.move_point('P_HOME')
+
+    for layer in range(1, layers + 1):
+        input(f'\n[{layer}/{layers}층] 큐브를 벨트 시작 위치에 올리고 Enter (그만하려면 Ctrl+C) ')
+        node.arrived.clear()
+        node.t_start = time.monotonic()
+        node.conveyor('S')
+        if fake:
+            threading.Timer(1.0, lambda: node.on_sensor(Bool(data=True))).start()
+
+        result = arrange.pick_and_stack(layer, end_at_box=False)
+        write_log(layer, result)
+
+        if result.ok:
+            belt_s = node.t_arrive - node.t_start
+            speed = travel_mm / belt_s if belt_s > 0 else 0
+            log(f'{layer}층 완료: {result.duration_s:.1f}초, 재시도 {result.retries}회')
+            log(f'  벨트: 가동부터 도착까지 {belt_s:.2f}초. 큐브를 P_CONV_PLACE 위치에 올렸다면 '
+                f'{travel_mm:.0f} mm / {belt_s:.2f} s = {speed:.0f} mm/s')
+        else:
+            log(f'{layer}층 실패: {result.status} (재시도 {result.retries}회)')
+            break
+
+    robot.move_point('P_STACK2_PICKUP')
+    log('시험 끝. 탑은 그대로 둠 (회수는 권오민 파트)')
+
+
+def write_log(layer, result):
+    os.makedirs('records', exist_ok=True)
+    path = os.path.join('records', datetime.now().strftime('%Y-%m-%d') + '.csv')
+    new = not os.path.exists(path)
+    with open(path, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f)
+        if new:
+            writer.writerow(['time', 'mode', 'state', 'target', 'success', 'retry', 'duration_s', 'note'])
+        writer.writerow([datetime.now().isoformat(timespec='seconds'), 2, 'M2_STACK', f'layer{layer}',
+                         int(result.ok), result.retries, f'{result.duration_s:.1f}', result.status])
+
+
+def main():
+    rclpy.init()
+    node = StackTest()
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    done = threading.Event()
+
+    # 로봇 동작(블로킹)은 별도 스레드, ROS 콜백은 메인 스레드에서 돌린다 (설계서 4.3)
+    def work():
+        try:
+            time.sleep(0.5)     # 퍼블리셔 연결 대기
+            run(node)
+        except EStop:
+            node.get_logger().error('비상 정지로 중단')
+        except RobotError as e:
+            node.get_logger().error(f'로봇 오류: {e}')
+        except Exception as e:
+            node.get_logger().error(f'오류: {e}')
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    try:
+        while rclpy.ok() and not done.is_set():
+            executor.spin_once(timeout_sec=0.1)
+    except KeyboardInterrupt:
+        if node.robot is not None:
+            node.robot.stop()
+    finally:
+        try:
+            node.conveyor('X')
+            time.sleep(0.2)
+        except Exception:
+            pass
+        if node.robot is not None:
+            node.robot.close()
+        executor.shutdown()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()

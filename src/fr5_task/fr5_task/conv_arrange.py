@@ -1,0 +1,145 @@
+"""김찬중 파트: 벨트 끝 집기 + 판 2 탑 쌓기 (설계서 2장).
+
+한 번 부를 때마다 큐브 1개를 처리한다.
+  P_CONV_END_WAIT 에서 대기 → 센서 도착 → (D435 보정) → 집기 → 파지 확인
+  → 판 2 탑의 layer 층에 놓기 → (상자 스캔 자세로 가서 차례 반환)
+
+이 파일은 ROS를 모른다. 컨베이어와 비전은 함수로 받는다.
+  wait_arrived(timeout) -> bool   : 끝단 센서에 큐브가 도착할 때까지 기다림
+  stop_conveyor()                 : 벨트 정지
+  correct_pick() -> (dx, dy, drz) : 멈춘 큐브가 기준점에서 어긋난 양 [mm, mm, deg], 못 찾으면 None
+  correct_stack(layer) -> (dx, dy, drz) : 아래 큐브 윗면 기준 보정, 못 찾으면 None
+비전 함수는 없어도 된다 (None). 그러면 티칭값만으로 움직인다.
+"""
+import time
+from dataclasses import dataclass
+
+from .robot_io import offset_pose
+
+OK = 'OK'
+LOST = 'LOST'                 # 제한 시간 안에 큐브가 끝단에 오지 않음
+GRIP_FAILED = 'GRIP_FAILED'   # 재시도까지 했지만 못 잡음
+
+
+@dataclass
+class Result:
+    status: str
+    layer: int
+    retries: int = 0
+    duration_s: float = 0.0
+    arrive_s: float = 0.0     # 대기 시작부터 도착까지 걸린 시간
+
+    @property
+    def ok(self):
+        return self.status == OK
+
+
+class ConvArrange:
+    def __init__(self, robot, points, wait_arrived, stop_conveyor=None,
+                 correct_pick=None, correct_stack=None, log=print):
+        self.robot = robot
+        self.pts = points
+        self.wait_arrived = wait_arrived
+        self.stop_conveyor = stop_conveyor or (lambda: None)
+        self.correct_pick = correct_pick
+        self.correct_stack = correct_stack
+        self.log = log
+
+    # ---------------------------------------------------------------- 전체
+    def pick_and_stack(self, layer, end_at_box=True):
+        """큐브 1개를 벨트 끝에서 집어 탑의 layer 층(1~3)에 놓는다."""
+        if not 1 <= layer <= 3:
+            raise ValueError('layer는 1~3')
+        t0 = time.monotonic()
+        result = Result(status=OK, layer=layer)
+
+        # M2_WAIT_END: 대기 자세에서 도착을 기다린다
+        self.robot.move_point('P_CONV_END_WAIT')
+        self.robot.gripper(self.pts.get('GRIP_OPEN_CONV_PCT', self.pts['GRIP_OPEN_PCT']), what='gripper open (벨트 끝)')
+        arrived = self.wait_arrived(float(self.pts.get('ARRIVE_TIMEOUT', 15.0)))
+        result.arrive_s = time.monotonic() - t0
+        if not arrived:
+            self.log('도착 신호 없음 → 벨트 정지, 벨트 전체 확인 자세로')
+            self.stop_conveyor()
+            self.robot.move_point('P_CONV_CHECK')
+            result.status = LOST
+            result.duration_s = time.monotonic() - t0
+            return result
+
+        # M2_PICK_END: 집기 (실패하면 다시 잡기)
+        max_retry = int(self.pts.get('MAX_GRIP_RETRY', 2))
+        gripped = False
+        for attempt in range(max_retry + 1):
+            result.retries = attempt
+            if self._pick_at_end():
+                gripped = True
+                break
+            self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1})')
+            self.robot.gripper(self.pts.get('GRIP_OPEN_CONV_PCT', self.pts['GRIP_OPEN_PCT']), what='gripper open (벨트 끝)')
+        if not gripped:
+            self.robot.move_point('P_CONV_END_WAIT')
+            result.status = GRIP_FAILED
+            result.duration_s = time.monotonic() - t0
+            return result
+
+        # M2_STACK: 탑에 놓기
+        self._place_on_stack(layer)
+
+        if end_at_box:
+            self.robot.move_point('P_SCAN_BOX2_0')   # 여기서 권오민 파트에 차례를 넘김
+        result.duration_s = time.monotonic() - t0
+        return result
+
+    # ---------------------------------------------------------------- 집기
+    def _pick_at_end(self):
+        """멈춘 큐브를 집고, 접근점까지 들어 올린 뒤 파지 여부를 돌려준다."""
+        dx = dy = drz = 0.0
+        if self.correct_pick is not None:
+            self.robot.move_point('P_CONV_END_WAIT')   # 카메라가 큐브를 보는 자세
+            fix = self.correct_pick()
+            if fix is not None:
+                dx, dy, drz = fix
+                self.log(f'벨트 끝 보정: dx {dx:.1f} mm, dy {dy:.1f} mm, 회전 {drz:.1f}°')
+            else:
+                self.log('벨트 끝 보정 실패 → 티칭값 그대로 사용')
+
+        above = offset_pose(self.pts.pose('P_CONV_PICKUP'), dx, dy, 0.0, drz)
+        pick = offset_pose(self.pts.pose('P_CONV_END_PICK'), dx, dy, 0.0, drz)
+
+        self.robot.movel(above, what='P_CONV_PICKUP')
+        self.robot.movel(pick, vel=self.robot.vel_pick, what='P_CONV_END_PICK')
+        self.robot.close_grip()
+        self.robot.movel(above, vel=self.robot.vel_pick, what='P_CONV_PICKUP (들기)')
+        return self.robot.grip_ok()
+
+    # ---------------------------------------------------------------- 쌓기
+    def stack_pose(self, layer):
+        """layer 층에 놓는 자세 = P_STACK2 + (layer - 1) x STACK_PITCH."""
+        pitch = float(self.pts.get('STACK_PITCH', 25.0))
+        return offset_pose(self.pts.pose('P_STACK2'), dz=(layer - 1) * pitch)
+
+    def _place_on_stack(self, layer):
+        above = self.pts.pose('P_STACK2_PICKUP')
+        place = self.stack_pose(layer)
+
+        self.robot.movel(above, what='P_STACK2_PICKUP')
+
+        # 2층부터는 아래 큐브 윗면을 다시 찍어 중심과 회전을 맞춘다
+        if layer >= 2 and self.correct_stack is not None:
+            fix = self.correct_stack(layer)
+            if fix is not None:
+                dx, dy, drz = fix
+                self.log(f'{layer}층 정렬 보정: dx {dx:.1f}, dy {dy:.1f}, 회전 {drz:.1f}°')
+                above = offset_pose(above, dx, dy, 0.0, drz)
+                place = offset_pose(place, dx, dy, 0.0, drz)
+                self.robot.movel(above, what='P_STACK2_PICKUP (보정)')
+
+        self.robot.movel(place, vel=self.robot.vel_pick, what=f'P_STACK2 {layer}층')
+        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))   # 천천히 연다
+        self.robot.movel(above, vel=self.robot.vel_pick, what='P_STACK2_PICKUP (후퇴)')
+
+    # ---------------------------------------------------------------- 검증
+    def verify(self, stack_colors):
+        """층 수와 색 순서 검증. D435 색 검출(/detect_cubes, area=STACK2)이 붙은 뒤 구현한다."""
+        self.robot.move_point('P_SCAN_PLATE2')
+        raise NotImplementedError('탑 검증은 비전 연결 후 구현')
