@@ -1,0 +1,46 @@
+# ===== ROS2 / colcon 빌드 산출물 (빌드하면 다시 생김) =====
+build/
+install/
+log/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# ===== 개인 환경 (IDE·OS) =====
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# ===== 데이터·모델 (용량이 크고 다시 만들 수 있음) =====
+# 학습 데이터셋은 ~/cube_dataset 처럼 저장소 밖에 둔다
+datasets/
+runs/
+*.pt
+*.pth
+*.onnx
+*.engine
+# models/ 는 안내 문서만 커밋하고 가중치는 GitHub Release로 공유
+models/*
+!models/README.md
+
+# ===== 녹화·실행 기록 원본 =====
+*.bag
+*.db3
+*.mcap
+rosbag2_*/
+records/
+# 시험 결과로 남길 CSV는 docs/tests/data/ 에 T-NN 이름으로 복사해서 커밋
+
+# ===== 카메라 수집 원본 =====
+*_depth.npy
+
+# ===== 비밀정보·장비별 설정 =====
+.env
+*.local.yaml

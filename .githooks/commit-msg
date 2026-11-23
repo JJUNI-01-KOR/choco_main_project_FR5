@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# COMMIT_RULES.md 2절 커밋 메시지 형식 강제
+#   <type>(<scope>): <subject>
+# type   : feat | fix | docs | test | refactor | chore
+# scope  : 선택. interfaces|bringup|task|vision|conveyor|gui|fw|tools|rl|docs
+#          type 이 test 이면 필수이며 시험 ID(T-NN)
+# subject: 한글, 끝에 마침표 없음
+
+set -euo pipefail
+
+msg_file="$1"
+subject_line="$(head -n 1 "$msg_file")"
+
+# git 이 자동으로 만드는 메시지는 통과
+if [[ "$subject_line" =~ ^Merge\  ]] || [[ "$subject_line" =~ ^Revert\  ]] || \
+   [[ "$subject_line" =~ ^(fixup|squash)\! ]]; then
+  exit 0
+fi
+
+type_re='feat|fix|docs|test|refactor|chore'
+scope_re='interfaces|bringup|task|vision|conveyor|gui|fw|tools|rl|docs'
+
+fail() {
+  echo "commit-msg 훅: 커밋 메시지가 규칙을 어겼습니다." >&2
+  echo "  받은 메시지: $subject_line" >&2
+  echo "  $1" >&2
+  echo "" >&2
+  echo "형식: <type>(<scope>): <subject>  (COMMIT_RULES.md 참고)" >&2
+  echo "  type  : feat | fix | docs | test | refactor | chore" >&2
+  echo "  scope : 선택. ${scope_re//|/ | } (test 는 T-NN 필수)" >&2
+  echo "  subject: 한글로, 마침표 없이" >&2
+  echo "" >&2
+  echo "예시: feat(vision): YOLO-OBB 글자 검출기 추가" >&2
+  echo "예시: test(T-03): 밀기 정책 30장면 성공률 기록" >&2
+  exit 1
+}
+
+if [[ ! "$subject_line" =~ ^(${type_re})(\(([a-zA-Z0-9_-]+)\))?:\ (.+)$ ]]; then
+  fail "'<type>(<scope>): <subject>' 형식이 아닙니다 (콜론 뒤 공백 하나를 확인하세요)."
+fi
+
+type="${BASH_REMATCH[1]}"
+scope="${BASH_REMATCH[3]:-}"
+subject="${BASH_REMATCH[4]}"
+
+if [[ "$type" == "test" ]]; then
+  [[ -z "$scope" ]] && fail "test 커밋은 scope에 시험 ID(T-NN)를 적어야 합니다."
+  [[ ! "$scope" =~ ^T-[0-9]{2}$ ]] && fail "test 커밋의 scope '$scope'는 T-07 같은 형식이어야 합니다."
+elif [[ -n "$scope" && ! "$scope" =~ ^(${scope_re})$ ]]; then
+  fail "scope '$scope'는 COMMIT_RULES.md 2절 scope 목록 중 하나여야 합니다."
+fi
+
+[[ "$subject" =~ \.$ ]] && fail "subject 끝에 마침표를 붙이지 않습니다."
+
+# 시스템 로케일과 무관하게 UTF-8로 한글 판정 (LANG=C 인 PC에서도 동작)
+if ! printf '%s' "$subject" | LC_ALL=C.UTF-8 grep -qP '[\x{AC00}-\x{D7A3}]'; then
+  fail "subject는 한글로 작성합니다."
+fi
+
+exit 0

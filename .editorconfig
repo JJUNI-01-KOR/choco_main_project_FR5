@@ -1,0 +1,20 @@
+# 편집기마다 들여쓰기·줄바꿈이 달라 생기는 의미 없는 diff를 막는다
+# VSCode는 "EditorConfig for VS Code" 확장을 설치하면 적용된다
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 4
+
+[*.{yaml,yml,xml,launch.xml,json}]
+indent_size = 2
+
+[*.md]
+trim_trailing_whitespace = false
+
+[*.{ino,cpp,hpp,h}]
+indent_size = 2

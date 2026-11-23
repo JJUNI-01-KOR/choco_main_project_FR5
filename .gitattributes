@@ -1,0 +1,14 @@
+# 줄바꿈을 LF로 통일 (Windows PC에서 작업해도 셸 스크립트가 깨지지 않게)
+* text=auto eol=lf
+*.sh text eol=lf
+.githooks/* text eol=lf
+
+# 바이너리는 diff·병합하지 않음
+*.pdf binary
+*.png binary
+*.jpg binary
+
+# 3D 메시는 Git LFS (사용하기 전에 각자 `git lfs install` 1회)
+*.stl filter=lfs diff=lfs merge=lfs -text
+*.STL filter=lfs diff=lfs merge=lfs -text
+*.dae filter=lfs diff=lfs merge=lfs -text
