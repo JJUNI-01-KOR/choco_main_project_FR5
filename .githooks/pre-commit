@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# COMMIT_RULES.md 1절·CONVENTIONS.md 3절 강제
+#  1) main 에 직접 커밋 금지
+#  2) 브랜치명 형식 경고 (막지는 않음)
+#  3) 5MB 넘는 파일, 모델 가중치(*.pt 등) 커밋 금지
+
+set -euo pipefail
+
+branch="$(git symbolic-ref --short -q HEAD || true)"
+
+if [[ "$branch" == "main" ]]; then
+  echo "pre-commit 훅: 'main' 브랜치에는 직접 커밋할 수 없습니다." >&2
+  echo "  feature/<기능명>, fix/<내용>, docs/<문서명>, chore/<내용> 브랜치를 만들고" >&2
+  echo "  develop 을 거쳐 PR로 반영하세요. (COMMIT_RULES.md 참고)" >&2
+  echo "" >&2
+  echo "  예: git checkout -b feature/letter-detector develop" >&2
+  exit 1
+fi
+
+if [[ -n "$branch" && "$branch" != "develop" ]] && \
+   [[ ! "$branch" =~ ^(feature|fix|docs|chore)/[a-z0-9]+(-[a-z0-9]+)*$ ]]; then
+  echo "pre-commit 훅 경고: 브랜치명 '$branch'가 규칙과 다릅니다." >&2
+  echo "  feature/<기능명>, fix/<내용>, docs/<문서명>, chore/<내용> 형식(소문자+하이픈)을 쓰세요." >&2
+  echo "  (이 경고는 커밋을 막지 않습니다.)" >&2
+fi
+
+max_bytes=$((5 * 1024 * 1024))
+blocked=0
+while IFS= read -r -d '' f; do
+  case "$f" in
+    *.pt|*.pth|*.onnx|*.engine|*.bag|*.db3|*.mcap|*_depth.npy)
+      echo "pre-commit 훅: '$f' 는 커밋 금지 파일입니다 (가중치·녹화 원본). models/README.md 참고." >&2
+      blocked=1; continue ;;
+  esac
+  # LFS 대상은 포인터만 올라가므로 크기 검사 제외
+  if git check-attr filter -- "$f" | grep -q 'filter: lfs'; then
+    continue
+  fi
+  size=$(git cat-file -s ":$f" 2>/dev/null || echo 0)
+  if (( size > max_bytes )); then
+    echo "pre-commit 훅: '$f' ($((size / 1024))KB) 가 5MB를 넘습니다. LFS 또는 Release로 공유하세요." >&2
+    blocked=1
+  fi
+done < <(git diff --cached --name-only --diff-filter=AM -z)
+
+exit $blocked
