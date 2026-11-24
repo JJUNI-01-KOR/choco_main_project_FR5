@@ -122,6 +122,9 @@ class ConvArrange:
         above = self.pts.pose('P_STACK2_PICKUP')
         place = self.stack_pose(layer)
 
+        # 벨트 끝에서 판 2 까지는 손목이 크게 돌아서 직선 이동(MoveL)이 관절 한계에 걸린다 (11/24)
+        if self.pts.get('P_STACK2_VIA') is not None:
+            self.robot.move_point('P_STACK2_VIA')
         self.robot.movel(above, what='P_STACK2_PICKUP')
 
         # 2층부터는 아래 큐브 윗면을 다시 찍어 중심과 회전을 맞춘다

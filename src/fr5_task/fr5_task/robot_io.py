@@ -49,7 +49,12 @@ class RobotIO:
         self._check(self.robot.ResetAllError(), 'ResetAllError')
         self._check(self.robot.RobotEnable(1), 'RobotEnable')
         self._check(self.robot.Mode(0), 'Mode(자동)')
-        if activate_gripper:
+        # 로봇을 껐다 켜면 그리퍼 활성화가 풀려 위치값이 갱신되지 않는다 (11/24 실물 확인)
+        state = self.robot.GetRobotRealTimeState()
+        inactive = isinstance(state, tuple) and state[0] == 0 and state[1].gripper_active == 0
+        if inactive:
+            self.log('그리퍼가 비활성 상태 → 리셋·활성화 (그리퍼가 한 번 움직인다)')
+        if activate_gripper or inactive:
             self.robot.ActGripper(GRIPPER_INDEX, 0)
             time.sleep(1)
             self._check(self.robot.ActGripper(GRIPPER_INDEX, 1), 'ActGripper')
@@ -130,23 +135,28 @@ class RobotIO:
                                            10000, 0, 0, 0, 0, 0), what)
         self._wait_gripper()
 
-    def _wait_gripper(self, timeout=6.0):
+    def _wait_gripper(self, timeout=6.0, hold=0.5):
         """그리퍼가 멈출 때까지 기다린다.
 
-        MoveGripper는 동작이 끝나기 전에 돌아온다 (11/23 실물 확인). 실시간 상태의
-        동작 완료 신호가 켜지고 위치값이 두 번 연속 같을 때까지 기다린다.
+        MoveGripper는 동작이 끝나기 전에 돌아온다 (11/23 실물 확인). 위치값이 hold 초 동안
+        변하지 않고 동작 완료 신호가 켜져 있을 때만 멈춘 것으로 본다. 두 번 연속 같은 값만
+        보면 닫히는 도중(예: 88%)에 멈춘 것으로 잘못 볼 수 있다 (11/24 실물 확인).
         """
         time.sleep(0.3)             # 움직이기 시작할 시간
         t0 = time.monotonic()
         last = None
+        since = t0                  # 지금 값이 처음 읽힌 시각
         while time.monotonic() - t0 < timeout:
             ret = self.robot.GetRobotRealTimeState()
             if isinstance(ret, tuple) and ret[0] == 0:
                 pos = ret[1].gripper_position
-                if ret[1].gripper_motiondone != 0 and pos == last:
+                now = time.monotonic()
+                if last is None or abs(pos - last) > 0.5:
+                    last = pos
+                    since = now
+                elif ret[1].gripper_motiondone != 0 and now - since >= hold:
                     return
-                last = pos
-            time.sleep(0.1)
+            time.sleep(0.05)
         self.log('그리퍼 동작 완료를 확인하지 못함 (시간 초과)')
 
     def open(self, speed=None):
