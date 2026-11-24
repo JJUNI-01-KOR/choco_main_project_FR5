@@ -10,6 +10,7 @@
 #   python3 tools/vision/capture_scan.py --auto             # 자동 노출로 먼저 화면만 볼 때
 #   python3 tools/vision/capture_scan.py --detect           # 색 검출 결과를 화면에 실시간으로 겹쳐 본다
 #   python3 tools/vision/capture_scan.py --detect --roi 215 15 470 440    # 상자 안쪽만 검출
+#   python3 tools/vision/capture_scan.py --detect --area conv             # 벨트용 색 범위와 카메라 값으로
 import argparse
 import json
 import os
@@ -26,8 +27,12 @@ W, H, FPS = 848, 480, 30
 
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_vision'))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fr5_vision.color_detector import DEFAULT_HSV, detect_colors     # noqa: E402
+from fr5_vision.color_detector import HSV_SETS, detect_colors        # noqa: E402
 from show_detect import draw                                          # noqa: E402
+
+# 영역마다 쓰는 카메라 값 (노출, 화이트밸런스). 색 범위(HSV_SETS)와 한 묶음이라 하나를 바꾸면 같이 다시 맞춘다.
+# conv 값은 아직 재지 않아 box 와 같다. 벨트 끝 자세에서 정한 뒤 바꾼다.
+AREA_CAMERA = {'box': (65.0, 5500.0), 'conv': (65.0, 5500.0)}
 
 
 # 카메라를 열고 (pipeline, align, meta) 를 돌려준다. meta 는 meta.json 에 그대로 쓴다.
@@ -78,8 +83,10 @@ def save_shot(bgr, depth, meta, note):
 
 def main():
     ap = argparse.ArgumentParser(description='스캔 사진 저장')
-    ap.add_argument('--exposure', type=float, default=65.0, help='컬러 노출 값')
-    ap.add_argument('--wb', type=float, default=5500.0, help='화이트밸런스 [K]')
+    ap.add_argument('--area', choices=sorted(HSV_SETS), default='box',
+                    help='어디를 찍는지: box 상자, conv 벨트. 색 범위와 카메라 기본값이 같이 바뀐다')
+    ap.add_argument('--exposure', type=float, help='컬러 노출 값 (안 주면 영역 기본값)')
+    ap.add_argument('--wb', type=float, help='화이트밸런스 [K] (안 주면 영역 기본값)')
     ap.add_argument('--auto', action='store_true', help='자동 노출·화이트밸런스를 켠 채로 본다')
     ap.add_argument('--note', default='', help='meta.json 에 남길 메모 (예: BOX2_0)')
     ap.add_argument('--detect', action='store_true', help='색 검출 결과를 화면에 겹쳐 본다')
@@ -87,7 +94,12 @@ def main():
     args = ap.parse_args()
 
     roi = tuple(args.roi) if args.roi else None
-    pipe, align, meta = open_camera(args.exposure, args.wb, args.auto)
+    hsv_ranges = HSV_SETS[args.area]
+    exposure = AREA_CAMERA[args.area][0] if args.exposure is None else args.exposure
+    wb = AREA_CAMERA[args.area][1] if args.wb is None else args.wb
+    pipe, align, meta = open_camera(exposure, wb, args.auto)
+    meta['area'] = args.area
+    print(f'영역 {args.area}, 노출 {exposure:.0f}, 화이트밸런스 {wb:.0f}' + (' (자동)' if args.auto else ''))
     try:
         for _ in range(30):                 # 노출이 자리 잡을 때까지 버린다
             pipe.wait_for_frames()
@@ -97,11 +109,11 @@ def main():
             view = bgr.copy()
             text = f'brightness {bgr.mean():.0f}  (s: save, q: quit)'
             if args.detect:             # 저장되는 사진은 표시를 겹치지 않은 원본이다
-                found = detect_colors(bgr, DEFAULT_HSV, roi=roi)
+                found = detect_colors(bgr, hsv_ranges, roi=roi)
                 view = draw(bgr, found, roi)
                 counts = ' '.join(f'{label[0].upper()}{sum(d.label == label for d in found)}'
-                                  for label in DEFAULT_HSV)
-                text = f'{counts}  total {len(found)}  (s: save, q: quit)'
+                                  for label in hsv_ranges)
+                text = f'[{args.area}] {counts}  total {len(found)}  (s: save, q: quit)'
             cv2.putText(view, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4)
             cv2.putText(view, text, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
             cv2.imshow('capture_scan', view)

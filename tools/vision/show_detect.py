@@ -8,6 +8,7 @@
 #   python3 tools/vision/show_detect.py records/scan/*                  # 여러 장 한꺼번에
 #   python3 tools/vision/show_detect.py <폴더> --roi 150 40 560 400     # 상자 안쪽만 보기
 #   python3 tools/vision/show_detect.py <폴더> --click                  # 창을 띄워 누른 점의 HSV 출력
+#   python3 tools/vision/show_detect.py <폴더> --area conv              # 벨트용 색 범위로 (안 주면 찍을 때의 영역)
 import argparse
 import json
 import os
@@ -18,14 +19,14 @@ import numpy as np
 
 WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_vision'))
-from fr5_vision.color_detector import DEFAULT_HSV, detect_colors     # noqa: E402
+from fr5_vision.color_detector import HSV_SETS, detect_colors        # noqa: E402
 
 DRAW_BGR = {'red': (0, 0, 255), 'orange': (0, 128, 255), 'yellow': (0, 255, 255),
             'green': (0, 200, 0), 'blue': (255, 0, 0), 'purple': (255, 0, 160)}
 PATCH = 7       # 중심 둘레 (2*PATCH+1) 픽셀 사각형의 중앙값을 그 큐브의 색으로 본다
 
 
-# 폴더에서 (bgr, depth[mm], K) 를 읽는다.
+# 폴더에서 (bgr, depth[mm], K, 찍을 때의 영역) 을 읽는다.
 def load_shot(folder):
     bgr = cv2.imread(os.path.join(folder, 'color.png'))
     if bgr is None:
@@ -34,7 +35,7 @@ def load_shot(folder):
         meta = json.load(f)
     raw = cv2.imread(os.path.join(folder, 'depth.png'), cv2.IMREAD_UNCHANGED)
     depth = None if raw is None else raw.astype(np.float32) * meta['depth_scale_mm']
-    return bgr, depth, np.array(meta['K'], dtype=float)
+    return bgr, depth, np.array(meta['K'], dtype=float), meta.get('area', 'box')
 
 
 # (u, v) 둘레 작은 사각형의 HSV 중앙값.
@@ -63,12 +64,14 @@ def draw(bgr, found, roi):
 
 
 # 사진 한 장을 처리한다: 검출, 출력, detect.png 저장.
-def run_one(folder, roi):
-    bgr, depth, K = load_shot(folder)
+def run_one(folder, roi, area=None):
+    bgr, depth, K, shot_area = load_shot(folder)
+    area = area or shot_area
+    hsv_ranges = HSV_SETS[area]
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    found = detect_colors(bgr, DEFAULT_HSV, roi=roi, depth=depth, K=K)
-    counts = {label: sum(d.label == label for d in found) for label in DEFAULT_HSV}
-    print(f'\n{folder}')
+    found = detect_colors(bgr, hsv_ranges, roi=roi, depth=depth, K=K)
+    counts = {label: sum(d.label == label for d in found) for label in hsv_ranges}
+    print(f'\n{folder}  (영역 {area})')
     print('  개수:', ', '.join(f'{k} {v}' for k, v in counts.items()), f'/ 합계 {len(found)}')
     for d in sorted(found, key=lambda d: (d.label, d.u)):
         h, s, v = hsv_at(hsv, d.u, d.v)
@@ -100,10 +103,11 @@ def main():
     ap.add_argument('folders', nargs='+', help='capture_scan.py 가 남긴 폴더')
     ap.add_argument('--roi', type=int, nargs=4, metavar=('X', 'Y', 'W', 'H'), help='볼 영역')
     ap.add_argument('--click', action='store_true', help='마지막 사진을 띄워 누른 점의 HSV 출력')
+    ap.add_argument('--area', choices=sorted(HSV_SETS), help='색 범위: box 상자, conv 벨트 (안 주면 찍을 때의 영역)')
     args = ap.parse_args()
     roi = tuple(args.roi) if args.roi else None
     for folder in args.folders:
-        bgr, hsv = run_one(folder, roi)
+        bgr, hsv = run_one(folder, roi, args.area)
     if args.click:
         click_loop(bgr, hsv)
 
