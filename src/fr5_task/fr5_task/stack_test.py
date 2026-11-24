@@ -79,12 +79,19 @@ def make_corrector(node, pts, log):
         return None
     import numpy as np
     import pyrealsense2 as rs
-    from fr5_vision.conv_end_locator import correct
+    from fr5_vision.color_detector import HSV_SETS
+    from fr5_vision.conv_end_locator import correct, cube_color, find_cube
 
     pipe = rs.pipeline()
     cfg = rs.config()
     cfg.enable_stream(rs.stream.color, 848, 480, rs.format.bgr8, 30)
-    pipe.start(cfg)
+    profile = pipe.start(cfg)
+    # 색 범위(HSV_SETS['conv'])는 고정 노출·화이트밸런스로 잰 값이라 카메라도 같은 값으로 고정한다 (11/24)
+    sensor = profile.get_device().first_color_sensor()
+    sensor.set_option(rs.option.enable_auto_exposure, 0)
+    sensor.set_option(rs.option.enable_auto_white_balance, 0)
+    sensor.set_option(rs.option.exposure, float(pts.get('CONV_CAM_EXPOSURE', 65.0)))
+    sensor.set_option(rs.option.white_balance, float(pts.get('CONV_CAM_WB', 5500.0)))
     target = pts['CONV_END_TARGET_PX']
     mm_per_px = float(pts['CONV_END_MM_PER_PX'])
     sign_x = float(pts.get('CONV_END_SIGN_X', 1))
@@ -97,6 +104,9 @@ def make_corrector(node, pts, log):
         for _ in range(15):                 # 버퍼에 남은 옛 프레임 버리기
             pipe.wait_for_frames()
         img = np.asanyarray(pipe.wait_for_frames().get_color_frame().get_data())
+        found = find_cube(img, near=target)
+        correct_pick.last_color = cube_color(img, found, HSV_SETS['conv']) if found is not None else None
+        log(f'벨트 끝 색: {correct_pick.last_color}')
         fix = correct(img, target, mm_per_px, sign_x=sign_x, sign_y=sign_y)
         if fix is None:
             return None
@@ -108,6 +118,7 @@ def make_corrector(node, pts, log):
             drz = 0.0
         return dx, dy, drz
 
+    correct_pick.last_color = None
     return correct_pick
 
 
