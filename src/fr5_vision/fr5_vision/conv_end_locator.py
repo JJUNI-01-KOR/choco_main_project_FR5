@@ -75,3 +75,29 @@ def correct(bgr, target_px, mm_per_px, **mapping):
     cx, cy, yaw, _ = found
     dx, dy = pixel_offset_mm(cx, cy, target_px, mm_per_px)
     return image_to_base(dx, dy, yaw, **mapping)
+
+
+def cube_color(bgr, found, hsv_ranges, min_frac=0.5):
+    """find_cube 가 찾은 큐브의 색 이름을 돌려준다. 못 정하면 None (11/24).
+
+    found: find_cube 의 반환값 (cx, cy, yaw, side). 큐브 가운데 (한 변의 45%) 정사각형만 본다.
+    hsv_ranges: color_detector.HSV_SETS['conv'] 같은 {색: [[h, s, v, h, s, v], ...]}.
+    색마다 범위에 드는 픽셀 비율을 세어 가장 높은 색을 고르고, 그 비율이 min_frac 미만이면 None.
+    """
+    cx, cy, _, side = found
+    half = max(3, int(side * 0.225))
+    h, w = bgr.shape[:2]
+    x0, x1 = max(0, int(cx) - half), min(w, int(cx) + half)
+    y0, y1 = max(0, int(cy) - half), min(h, int(cy) + half)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    hsv = cv2.cvtColor(bgr[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    best, best_frac = None, 0.0
+    for label, ranges in hsv_ranges.items():
+        mask = np.zeros(hsv.shape[:2], np.uint8)
+        for r in ranges:
+            mask |= cv2.inRange(hsv, np.array(r[:3], np.uint8), np.array(r[3:], np.uint8))
+        frac = float(np.count_nonzero(mask)) / mask.size
+        if frac > best_frac:
+            best, best_frac = label, frac
+    return best if best_frac >= min_frac else None
