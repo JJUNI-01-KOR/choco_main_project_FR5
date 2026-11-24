@@ -1,0 +1,32 @@
+# 복사해서 쓴다: cp data.yaml.example ~/cube_dataset/dataset/data.yaml
+# path 는 각자 PC의 절대 경로로 고친다 (02_make_dataset.py 가 자동 생성하기도 한다).
+path: /home/<사용자>/cube_dataset/dataset
+train: images/train
+val: images/val
+names:
+  0: "1"
+  1: "2"
+  2: "3"
+  3: "4"
+  4: "5"
+  5: "6"
+  6: "7"
+  7: "8"
+  8: "9"
+  9: "A"
+  10: "B"
+  11: "C"
+  12: "D"
+  13: "E"
+  14: "F"
+  15: "G"
+  16: "H"
+  17: "I"
+  18: "R"
+  19: "O"
+  20: "N"
+  21: "Y"
+  22: "L"
+  23: "W"
+  24: "U"
+  25: "P"
