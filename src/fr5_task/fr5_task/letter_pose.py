@@ -14,7 +14,12 @@ ROS 도 로봇도 모르는 순수 계산이다. 각도는 전부 base 에서 �
      로 잡으면 된다. 큐브를 쥔 채로는 돌리지 않는다.
   4. PLACE_RZ - FACE 가 90° 의 배수여야 한다 (그래야 집는 각도가 큐브 모서리와 나란하다).
      아니면 손가락이 큐브 모서리를 비스듬히 문다. check_place_config 로 확인한다.
+  5. 상자에서는 밀기로 틈이 열린 축으로만 집을 수 있다. 3 의 rz 는 손가락이 글자의 위·아래 면을
+     잡는 방향이다 (놓을 때 손가락이 줄과 직각이라 옆 큐브와 안 부딪힌다). 좌·우 면 쪽만 열렸으면
+     그 방향으로 집어서 빈 자리(P_REORIENT)에 같은 rz 로 내려놓고, 위·아래 면으로 다시 잡는다
+     (큐브 방향은 그대로라서 다시 잡는 rz 는 3 의 값). plan_grasp 이 이 순서를 정한다.
 """
+from dataclasses import dataclass
 
 
 def wrap180(deg):
@@ -69,3 +74,36 @@ def check_place_config(place_rz_deg, face_deg, tol_deg=2.0, strict=False):
 def nearest_equivalent(rz_deg, ref):
     """같은 방향을 가리키는 rz + 360n 중 ref 에 가장 가까운 값 (손목이 덜 돌게)."""
     return rz_deg + 360.0 * round((ref - rz_deg) / 360.0)
+
+
+@dataclass
+class GraspPlan:
+    final_rz: float             # 판 1 에 놓기 전에 마지막으로 집는 rz (손가락이 글자 위·아래 면을 잡음)
+    first_rz: float = None      # 중간 재잡기가 필요할 때 처음 집는 rz (좌·우 면). 없으면 None
+
+    @property
+    def regrasp(self):
+        return self.first_rz is not None
+
+
+def plan_grasp(up_base_deg, open_up_down, open_left_right, place_rz_deg, face_deg, ref_rz_deg=None):
+    """열린 축에 따라 집는 계획을 세운다. 둘 다 막혔으면 None (더 밀어야 한다).
+
+    open_up_down   : 글자 위쪽·아래쪽 면 사이로 손가락이 들어갈 수 있다
+    open_left_right: 글자 왼쪽·오른쪽 면 사이로 들어갈 수 있다
+    ref_rz_deg     : 지금 TCP rz. 좌·우 면으로 집을 때 손목이 덜 돌아가는 쪽(±90°)을 고른다.
+    """
+    final = grasp_rz(up_base_deg, place_rz_deg, face_deg)
+    if open_up_down:
+        return GraspPlan(final_rz=final)
+    if not open_left_right:
+        return None
+    ref = final if ref_rz_deg is None else ref_rz_deg
+    # 좌·우 면을 잡는 rz 는 final ± 90°. 둘은 같은 면 쌍을 잡고 손가락만 180° 뒤바뀐다
+    first = min((wrap180(final + 90.0), wrap180(final - 90.0)), key=lambda r: angle_diff(r, ref))
+    return GraspPlan(final_rz=final, first_rz=first)
+
+
+def closing_axis_deg(rz_deg, place_rz_deg, face_deg):
+    """이 rz 에서 손가락이 닫히는 축의 base 각도 (0~180). 놓는 자세에서는 글자 위쪽 방향과 나란하다."""
+    return (rz_deg + (face_deg - place_rz_deg)) % 180.0

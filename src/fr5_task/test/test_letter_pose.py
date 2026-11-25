@@ -7,8 +7,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from fr5_task.letter_pose import (angle_diff, calibrate_cam_yaw, check_place_config,   # noqa: E402
-                                  grasp_rz, image_up_to_base, nearest_equivalent,
-                                  upright_after_place)
+                                  closing_axis_deg, grasp_rz, image_up_to_base,
+                                  nearest_equivalent, plan_grasp, upright_after_place)
 
 PLACE_RZ = -179.656     # P_SLOT1_1 의 rz
 FACE = 90.0             # 글자 위쪽이 base +y 를 향하게 (예시)
@@ -53,3 +53,47 @@ def test_check_place_config_requires_multiple_of_90():
 def test_nearest_equivalent_keeps_within_wrist_range():
     assert nearest_equivalent(-170.0, ref=170.0) == pytest.approx(190.0)
     assert nearest_equivalent(10.0, ref=-10.0) == pytest.approx(10.0)
+
+
+def axis_gap(axis_deg, target_deg):
+    """두 축(0~180) 사이 각도 차이 (0~90)."""
+    d = abs(axis_deg - target_deg) % 180.0
+    return min(d, 180.0 - d)
+
+
+@pytest.mark.parametrize('up', [-90.0, -10.0, 33.0, 91.0, 170.0])
+def test_plan_up_down_open_grasps_directly_along_letter_up(up):
+    plan = plan_grasp(up, True, False, PLACE_RZ, FACE)
+    assert not plan.regrasp
+    assert axis_gap(closing_axis_deg(plan.final_rz, PLACE_RZ, FACE), up % 180.0) < 1e-6
+    assert angle_diff(upright_after_place(up, plan.final_rz, PLACE_RZ), FACE) < 1e-6
+
+
+@pytest.mark.parametrize('up', [-90.0, 0.0, 47.0, 135.0])
+def test_plan_both_open_prefers_up_down_without_regrasp(up):
+    plan = plan_grasp(up, True, True, PLACE_RZ, FACE)
+    assert not plan.regrasp
+
+
+@pytest.mark.parametrize('up', [-90.0, 0.0, 47.0, 135.0])
+def test_plan_left_right_only_regrasps_then_places_upright(up):
+    plan = plan_grasp(up, False, True, PLACE_RZ, FACE)
+    assert plan.regrasp
+    # 처음에는 글자 위쪽과 직각인 면(좌·우)을 잡는다
+    assert axis_gap(closing_axis_deg(plan.first_rz, PLACE_RZ, FACE), up % 180.0) == pytest.approx(90.0)
+    # 같은 rz 로 내려놓으면 큐브 방향이 그대로라서, 다시 잡는 rz 로 놓으면 글자가 선다
+    assert angle_diff(upright_after_place(up, plan.final_rz, PLACE_RZ), FACE) < 1e-6
+    assert axis_gap(closing_axis_deg(plan.final_rz, PLACE_RZ, FACE), up % 180.0) < 1e-6
+
+
+def test_plan_left_right_picks_rz_near_current_wrist():
+    up = 0.0
+    final = grasp_rz(up, PLACE_RZ, FACE)
+    a = plan_grasp(up, False, True, PLACE_RZ, FACE, ref_rz_deg=final + 80)
+    b = plan_grasp(up, False, True, PLACE_RZ, FACE, ref_rz_deg=final - 80)
+    assert angle_diff(a.first_rz, final + 90) < 1e-6
+    assert angle_diff(b.first_rz, final - 90) < 1e-6
+
+
+def test_plan_returns_none_when_both_axes_blocked():
+    assert plan_grasp(0.0, False, False, PLACE_RZ, FACE) is None
