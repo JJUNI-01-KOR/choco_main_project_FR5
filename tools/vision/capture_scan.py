@@ -99,6 +99,7 @@ def main():
     wb = AREA_CAMERA[args.area][1] if args.wb is None else args.wb
     pipe, align, meta = open_camera(exposure, wb, args.auto)
     meta['area'] = args.area
+    K = np.array(meta['K'])
     print(f'영역 {args.area}, 노출 {exposure:.0f}, 화이트밸런스 {wb:.0f}' + (' (자동)' if args.auto else ''))
     try:
         for _ in range(30):                 # 노출이 자리 잡을 때까지 버린다
@@ -109,7 +110,9 @@ def main():
             view = bgr.copy()
             text = f'brightness {bgr.mean():.0f}  (s: save, q: quit)'
             if args.detect:             # 저장되는 사진은 표시를 겹치지 않은 원본이다
-                found = detect_colors(bgr, hsv_ranges, roi=roi)
+                # 실제 실행과 같게 깊이도 넘긴다: 큐브 윗면만 보고, 큐브 크기도 거리로 계산한다 (11/25)
+                found = detect_colors(bgr, hsv_ranges, roi=roi, K=K,
+                                      depth=depth.astype(np.float32) * meta['depth_scale_mm'])
                 view = draw(bgr, found, roi)
                 counts = ' '.join(f'{label[0].upper()}{sum(d.label == label for d in found)}'
                                   for label in hsv_ranges)
