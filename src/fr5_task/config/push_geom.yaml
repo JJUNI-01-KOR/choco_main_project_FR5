@@ -1,0 +1,34 @@
+# 밀기 정책 기하 계산 설정값 (fr5_task/push_geom.py). 단위 m, s, deg(cand_angles).
+# 학습 때 값과 같아야 한다 (원본: choco-FR5-push-RL fr5_push_env_cfg.py, 모델 cat_v1 학습 설정, 2026-11-26).
+# 바꾸면 정책 입력이 달라지므로 시뮬에서 다시 학습·평가한 값으로만 바꾼다.
+push_geom:
+  camera_bottom_above_tip: 0.061
+  camera_half: [0.055, 0.045]
+  cand_angles: [0.0, 22.5, 45.0, 67.5, 90.0]
+  cand_dists: [0.035, 0.025, 0.015]
+  cand_neighbours: 6
+  cand_target: true
+  cand_wall: true
+  cand_wall_square: false
+  finger_clear_depth: 0.018
+  finger_clear_width: 0.02
+  finger_foot_half: [0.007, 0.0077]
+  finger_wall_extra: 0.0
+  grasp_tip_z: 0.012
+  housing_bottom_above_tip: 0.038
+  housing_half: [0.0365, 0.0115]
+  lookahead_topk: 6
+  max_pushes: 3
+  obs_lookahead: true
+  obs_neighbour_radius: 0.12
+  obs_neighbours: 8
+  push_speed: 0.025
+  push_tip_z: 0.017
+  safety_margin: 0.002
+  start_clearance: 0.005
+  t_push: 1.6
+  tray_inner_half: [0.15, 0.15]
+  tray_wall_height: 0.03
+  wall_push_gap: 0.003
+  wall_square_mode: 'normal'
+  wall_stop_gap: 0.002
