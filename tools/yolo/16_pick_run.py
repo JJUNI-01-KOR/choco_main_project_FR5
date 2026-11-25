@@ -5,6 +5,8 @@
 흐름: P_SCAN_BOX1_0 으로 이동 → D435 로 촬영(여러 장 합침) → 글자·방향·잡기 판정 → 필요한 글자 중 집을 큐브 선택
       → (좌·우 면만 열렸으면 재잡기) → 집어서 들어 올림 → (--put-back 이면) 제자리에 내려놓음
 
+  --place-at P_SLOT1_1 : 집은 뒤 그 점의 (x, y, z) 로 옮겨 글자가 정면(LETTER_UP_DEG)으로 서게 내려놓는다.
+           손목 방향은 점의 rz 가 아니라 집을 때 정한 값(place_rz)을 쓴다. --place-xy X Y --place-z Z 로 좌표를 직접 줄 수도 있다.
   --step : 로봇이 움직이거나 그리퍼를 쓸 때마다 Enter 로 확인을 받는다 (q 를 치면 그 자리에서 중단). 첫 실물 시험에 쓴다.
   --dry  : 로봇은 움직이지 않고 어디로 어떻게 움직일지 로그로만 보여 준다. 카메라는 진짜로 쓴다.
            로봇이 지금 P_SCAN_BOX1_0 에 서 있어야 한다 (웹 화면에서 먼저 이동). 현재 TCP 를 읽기만 해서
@@ -38,6 +40,7 @@ import orient_common  # noqa: F401  (src/fr5_vision 을 import 경로에 올린�
 WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_task'))
 from fr5_task.letter_pick import CalibrationMissing, LetterPick       # noqa: E402
+from fr5_task.letter_place import LetterPlace                         # noqa: E402
 from fr5_task.letter_select import BLOCKED, DIRECT, open_faces         # noqa: E402
 from fr5_task.points import Points                                    # noqa: E402
 from fr5_task.robot_io import DEFAULT_IP, EStop, RobotIO              # noqa: E402
@@ -125,6 +128,9 @@ def main():
     ap.add_argument('--need', required=True, help='필요한 글자(쉼표). 예: 2 또는 E,L,2')
     ap.add_argument('--dry', action='store_true', help='로봇은 움직이지 않는다')
     ap.add_argument('--step', action='store_true', help='동작마다 Enter 로 확인 (첫 실물 시험용)')
+    ap.add_argument('--place-at', default='', help='집은 큐브를 내려놓을 티칭 점 이름 (예: P_SLOT1_1)')
+    ap.add_argument('--place-xy', type=float, nargs=2, metavar=('X', 'Y'), help='내려놓을 좌표 [mm] (--place-z 필요)')
+    ap.add_argument('--place-z', type=float, help='내려놓을 TCP 높이 [mm] (큐브를 쥔 채 바닥에 닿은 값)')
     ap.add_argument('--put-back', action='store_true', help='집어서 들었다가 제자리에 내려놓는다')
     ap.add_argument('--vel', type=float, default=10.0, help='이동 속도 [%%] (기본 10)')
     ap.add_argument('--conf', type=float, default=0.4)
@@ -138,6 +144,16 @@ def main():
         print('!! BOX1_CAM_A/T 가 비어 있어 가짜 변환을 쓴다. 로봇 좌표는 틀리고 움직임의 순서와 손목 각도만 본다')
         pts._flat['BOX1_CAM_A'], pts._flat['BOX1_CAM_T'] = FAKE_A, FAKE_T
     needed = Counter(x.strip().upper() for x in a.need.split(',') if x.strip())
+    dest = None                                    # 내려놓을 (x, y, z)
+    if a.place_at:
+        pose = pts.pose(a.place_at)
+        dest = (pose[0], pose[1], pose[2])
+    elif a.place_xy:
+        if a.place_z is None:
+            sys.exit('--place-xy 는 --place-z 도 같이 줘야 한다')
+        dest = (a.place_xy[0], a.place_xy[1], a.place_z)
+    if dest and a.put_back:
+        sys.exit('--put-back 과 --place-at/--place-xy 는 같이 쓸 수 없다')
 
     yolo, net = YOLO(a.model), load_model(os.path.expanduser(a.orient))
     cam = D435()
@@ -196,6 +212,11 @@ def main():
         robot.connect()
         res = (pick.pick_and_put_back if a.put_back else pick.pick)(needed)
         print('\n결과:', res)
+        if res.ok and dest is not None:
+            placer = LetterPlace(robot, pts)
+            print(f'\n내려놓기: ({dest[0]:.1f}, {dest[1]:.1f}, z {dest[2]:.1f}), 손목 {res.place_rz:.1f}°')
+            placer.place(*dest, res.place_rz, here=pick.carry_pose, back_to='P_SCAN_BOX1_0')
+            print('내려놓았다. 글자 위쪽이 base -Y(사람 쪽에서 읽힘)를 향해야 한다')
         if res.ok and not a.put_back and not a.dry:
             print('큐브를 쥔 채 서 있다. 내려놓으려면 로봇을 직접 조작하거나 --put-back 으로 다시 실행')
     except CalibrationMissing as e:
