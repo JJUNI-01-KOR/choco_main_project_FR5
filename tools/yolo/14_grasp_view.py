@@ -30,6 +30,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from orient_common import CROP
+from smooth import DepthMedian, FaceTracker, dedup
 from fr5_vision.grasp_checker import (FACE_NAMES, check_cube, fit_floor, region_polygons,
                                       roi_mask_from_cubes)
 from fr5_vision.letter_orient import crop_cube, load_model, predict_k, up_angle_deg
@@ -37,14 +38,15 @@ from fr5_vision.letter_orient import crop_cube, load_model, predict_k, up_angle_
 PROFILES = [(848, 480, 15), (640, 480, 30), (640, 480, 15), (848, 480, 30), (1280, 720, 15)]
 
 
-def annotate(bgr, depth_m, fx, yolo, net, conf, imgsz):
+def annotate(bgr, depth_m, fx, yolo, net, conf, imgsz, tracker=None):
     vis = bgr.copy()
     res = yolo(bgr, imgsz=imgsz, conf=conf, verbose=False)[0]
     cubes = []
     if res.obb is not None and len(res.obb):
         for (cx, cy, w, h, r), c, k in zip(res.obb.xywhr.cpu().numpy(), res.obb.conf.cpu().numpy(),
                                            res.obb.cls.cpu().numpy().astype(int)):
-            cubes.append(((float(cx), float(cy), float(w), float(h), float(r)), yolo.names[k]))
+            cubes.append(((float(cx), float(cy), float(w), float(h), float(r)), yolo.names[k], float(c)))
+    cubes = [(xywhr, name) for xywhr, name, _ in dedup(cubes)]      # 같은 자리에 겹친 검출은 하나만
     if not cubes:
         return vis, [], 'no cube'
     try:
@@ -55,14 +57,18 @@ def annotate(bgr, depth_m, fx, yolo, net, conf, imgsz):
     pp = (depth_m.shape[1] / 2.0, depth_m.shape[0] / 2.0)
     overlay = vis.copy()
     out = []
+    if tracker is not None:
+        tracker.begin()
     for xywhr, name in cubes:
         res_c = check_cube(depth_m, floor, xywhr, fx)
+        blocked = tracker.stable(xywhr[0], xywhr[1], res_c.faces) if tracker is not None else res_c.blocked
         for face, poly in enumerate(region_polygons(floor, xywhr, fx, principal=pp)):
-            color = (0, 0, 255) if res_c.faces[face].blocked else (0, 200, 0)
+            color = (0, 0, 255) if blocked[face] else (0, 200, 0)
             cv2.fillConvexPoly(overlay, np.round(poly).astype(np.int32), color)
         cx, cy = int(xywhr[0]), int(xywhr[1])
-        axes = ('0' if res_c.grip_ok_0 else '-') + ('90' if res_c.grip_ok_90 else '-')
-        bad = ','.join(FACE_NAMES[i] for i, f in enumerate(res_c.faces) if f.blocked)
+        ok0, ok90 = not (blocked[0] or blocked[1]), not (blocked[2] or blocked[3])
+        axes = ('0' if ok0 else '-') + ('90' if ok90 else '-')
+        bad = ','.join(FACE_NAMES[i] for i, b in enumerate(blocked) if b)
         cv2.putText(vis, f'{name} open[{axes}]' + (f' X:{bad}' if bad else ''), (cx - 50, cy - 38),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 3)
         cv2.putText(vis, f'{name} open[{axes}]' + (f' X:{bad}' if bad else ''), (cx - 50, cy - 38),
@@ -74,6 +80,8 @@ def annotate(bgr, depth_m, fx, yolo, net, conf, imgsz):
                    int(cy + 0.6 * xywhr[2] * math.sin(math.radians(theta))))
             cv2.arrowedLine(vis, (cx, cy), tip, (255, 0, 0), 2, tipLength=0.3)
         out.append((name, res_c))
+    if tracker is not None:
+        tracker.end()
     vis = cv2.addWeighted(overlay, 0.35, vis, 0.65, 0)
     return vis, out, f'floor tilt across image {tilt_mm:+.1f} mm'
 
@@ -130,6 +138,7 @@ def main():
     pipe, align, fx, scale = open_camera(PROFILES)
     save_dir = os.path.expanduser('~/cube_dataset/grasp')
     os.makedirs(save_dir, exist_ok=True)
+    med, tracker = DepthMedian(5), FaceTracker()        # 깜빡임 줄이기: depth 5프레임 중앙값 + 면 상태 이력
     try:
         while True:
             fr = align.process(pipe.wait_for_frames())
@@ -138,7 +147,8 @@ def main():
                 continue
             bgr = np.asanyarray(cf.get_data())
             depth = np.asanyarray(df.get_data()).astype(np.float32) * scale
-            vis, out, info = annotate(bgr, depth, fx, yolo, net, a.conf, a.imgsz)
+            depth = med.push(depth)
+            vis, out, info = annotate(bgr, depth, fx, yolo, net, a.conf, a.imgsz, tracker)
             cv2.putText(vis, f'{len(out)} cubes  {info}', (10, vis.shape[0] - 12), cv2.FONT_HERSHEY_SIMPLEX,
                         0.6, (255, 255, 255), 2)
             cv2.imshow('grasp view (s=save, q=quit)', vis)

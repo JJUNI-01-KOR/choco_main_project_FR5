@@ -30,6 +30,7 @@ import numpy as np
 from ultralytics import YOLO
 
 from orient_common import CROP
+from smooth import DepthMedian, FaceTracker, dedup
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src', 'fr5_task'))
 from fr5_task.letter_select import (BLOCKED, DIRECT, REGRASP, Candidate, can_finish, choose,   # noqa: E402
                                     open_faces, summarize)
@@ -40,13 +41,15 @@ COLOR = {DIRECT: (0, 200, 0), REGRASP: (0, 165, 255), BLOCKED: (0, 0, 255)}
 PROFILES = [(848, 480, 15), (640, 480, 30), (640, 480, 15), (848, 480, 30), (1280, 720, 15)]
 
 
-def analyse(bgr, depth_m, fx, yolo, net, conf, imgsz):
+def analyse(bgr, depth_m, fx, yolo, net, conf, imgsz, tracker=None):
     """검출 + 방향 + 잡기 판정 → Candidate 목록. 못 찾으면 ([], 이유)."""
     res = yolo(bgr, imgsz=imgsz, conf=conf, verbose=False)[0]
     found = []
     if res.obb is not None and len(res.obb):
-        for (cx, cy, w, h, r), k in zip(res.obb.xywhr.cpu().numpy(), res.obb.cls.cpu().numpy().astype(int)):
-            found.append(((float(cx), float(cy), float(w), float(h), float(r)), yolo.names[k]))
+        for (cx, cy, w, h, r), c, k in zip(res.obb.xywhr.cpu().numpy(), res.obb.conf.cpu().numpy(),
+                                           res.obb.cls.cpu().numpy().astype(int)):
+            found.append(((float(cx), float(cy), float(w), float(h), float(r)), yolo.names[k], float(c)))
+    found = [(xywhr, name) for xywhr, name, _ in dedup(found)]     # 같은 자리에 겹친 검출은 하나만
     if not found:
         return [], 'no cube'
     try:
@@ -54,12 +57,18 @@ def analyse(bgr, depth_m, fx, yolo, net, conf, imgsz):
     except ValueError as e:
         return [], f'floor fit failed: {e}'
     cands = []
+    if tracker is not None:
+        tracker.begin()
     for xywhr, name in found:
         chk = check_cube(depth_m, floor, xywhr, fx)
+        blocked = tracker.stable(xywhr[0], xywhr[1], chk.faces) if tracker is not None else chk.blocked
         kk, pk = predict_k(net, crop_cube(bgr, xywhr, size=CROP))
         up = up_angle_deg(xywhr[4], kk)
-        ud, lr = open_faces(up, math.degrees(xywhr[4]), chk.grip_ok_0, chk.grip_ok_90)
+        ud, lr = open_faces(up, math.degrees(xywhr[4]), not (blocked[0] or blocked[1]),
+                            not (blocked[2] or blocked[3]))
         cands.append(Candidate(name, xywhr[0], xywhr[1], ud, lr, ref=(xywhr, up, pk)))
+    if tracker is not None:
+        tracker.end()
     return cands, ''
 
 
@@ -167,6 +176,7 @@ def main():
     pipe, align, fx, scale = open_camera(PROFILES)
     save = os.path.expanduser('~/cube_dataset/grasp')
     os.makedirs(save, exist_ok=True)
+    med, tracker = DepthMedian(5), FaceTracker()        # 깜빡임 줄이기: depth 5프레임 중앙값 + 면 상태 이력
     try:
         while True:
             fr = align.process(pipe.wait_for_frames())
@@ -175,7 +185,8 @@ def main():
                 continue
             bgr = np.asanyarray(cf.get_data())
             depth = np.asanyarray(df.get_data()).astype(np.float32) * scale
-            cands, why = analyse(bgr, depth, fx, yolo, net, a.conf, a.imgsz)
+            depth = med.push(depth)
+            cands, why = analyse(bgr, depth, fx, yolo, net, a.conf, a.imgsz, tracker)
             pick = choose(cands, needed) if cands else None
             vis = draw(bgr, cands, needed, pick)
             for i, line in enumerate(report_ascii(cands, needed, pick) if cands else [why]):
