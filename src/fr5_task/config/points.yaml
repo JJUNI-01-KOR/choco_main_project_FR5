@@ -13,6 +13,17 @@ common:
 vision:
   TARGET_PX: [0, 0]       # D435 장착 후 실측
   CENTER_TOL: 5
+  # 상자 2 스캔 자세의 카메라 → 로봇 변환 (권오민, 11/25). tools/calib/set_box2_cam.py 로 재서 채운다.
+  # [X, Y] = 찍을 때 TCP [X, Y] + BOX2_CAM_A · 카메라 [x, y] + BOX2_CAM_T  (mm)
+  BOX2_CAM_A: [[-0.9996, -0.0215], [-0.0197, 1.0130]]   # 11/25 실측
+  BOX2_CAM_T: [49.16, -45.29]   # 11/25 실측
+  GRIP_AXIS_DEG: 0   # 11/25 실측
+  GRIP_TURN_SIGN: 1   # 11/25 실측
+  APPROACH_OFFSET: 80     # 집을 자리 위 접근 높이 (설계서 3.4)
+  CARRY_OFFSET: 150       # 큐브를 들고 상자 밖으로 나갈 때 높이 (Z_TRAY_PICK 기준)
+  DROP_HEIGHT: 30         # 회수 때 놓는 높이 (Z_TRAY_PICK 기준, 설계서 3.4)
+  MAX_RESCAN: 2           # 재탐색 한도 (P_SCAN_BOX2_1, _2)
+  DEDUP_DIST: 15          # 재탐색 때 이 거리 안이면 같은 큐브
 
 mode1:
   P_SCAN_BOX1_0: {j: [95.142, -88.038, 82.194, -81.829, -89.029, 3.961]}

@@ -1,0 +1,150 @@
+# supply 시험. 로봇 대신 dry_run 인 RobotIO, 카메라 대신 가짜 detect 함수를 쓴다.
+# 실행: python3 -m pytest src/fr5_task/test/test_supply.py
+import os
+import re
+import sys
+from types import SimpleNamespace
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
+from fr5_task.points import Points                                          # noqa: E402
+from fr5_task.robot_io import RobotIO                                       # noqa: E402
+from fr5_task.supply import (GRIP_FAILED, NO_VISION, OK, Supply, Target,    # noqa: E402
+                             choose, merge_targets, to_target, wrap180)
+
+POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
+# 시험용 변환: 카메라 x → base -y, 카메라 y → base -x (좌우가 뒤집힌 경우)
+CAL = {'BOX2_CAM_A': '[[0.0, -1.0], [-1.0, 0.0]]', 'BOX2_CAM_T': '[0.0, 0.0]',
+       'GRIP_AXIS_DEG': '0', 'GRIP_TURN_SIGN': '1'}
+
+
+# 실측 전이라 비어 있는 변환값을 시험용 값으로 채운 points.yaml 을 만든다.
+def points(tmp_path):
+    text = open(POINTS, encoding='utf-8').read()
+    for key, value in CAL.items():
+        text, n = re.subn(rf'(?m)^(\s*){key}:.*$', rf'\g<1>{key}: {value}', text)
+        assert n == 1, key
+    path = tmp_path / 'points.yaml'
+    path.write_text(text, encoding='utf-8')
+    return Points(str(path))
+
+
+# 카메라가 본 큐브 하나 (Cube.msg 와 같은 항목).
+def cube(label, x, y, yaw=0.0, ok0=True, ok90=True):
+    return SimpleNamespace(label=label, x=x, y=y, z=390.0, yaw=yaw, grip_ok_0=ok0, grip_ok_90=ok90)
+
+
+# scenes: detect() 를 부를 때마다 차례로 돌려줄 큐브 목록. 다 쓰면 마지막 것을 계속 돌려준다.
+def make(tmp_path, scenes, stack=None):
+    pts = points(tmp_path)
+    lines = []
+    robot = RobotIO(pts, dry_run=True, log=lines.append)
+    queue = list(scenes)
+    detect = lambda: queue.pop(0) if len(queue) > 1 else queue[0]           # noqa: E731
+    return Supply(robot, pts, detect, stack=stack, log=lines.append), robot, pts, lines
+
+
+def test_wrap180():
+    assert wrap180(100.0) == -80.0 and wrap180(-100.0) == 80.0 and wrap180(90.0) == -90.0
+
+
+def test_to_target_converts_position_and_turn():
+    A, T = [[0.0, -1.0], [-1.0, 0.0]], [5.0, 0.0]
+    t = to_target(cube('red', 10.0, 20.0, yaw=0.0), (-200.0, -400.0), A, T, grip_axis=0.0, turn_sign=1.0)
+    assert (t.x, t.y) == (-215.0, -410.0)
+    # 그림의 0° 축은 base 의 -90° 방향, 90° 축은 180° 방향이다. 손가락이 base x 로 벌어지므로
+    # 90° 축은 그대로(0°) 잡고, 0° 축은 손목을 90° 돌려야 잡는다.
+    assert abs(t.turns[0]) < 1e-6 and abs(abs(t.turns[1]) - 90.0) < 1e-6
+
+
+def test_to_target_keeps_only_free_axes():
+    A, T = [[0.0, -1.0], [-1.0, 0.0]], [0.0, 0.0]
+    t = to_target(cube('red', 0, 0, ok0=True, ok90=False), (0, 0), A, T, 0.0, 1.0)
+    assert len(t.turns) == 1 and abs(abs(t.turns[0]) - 90.0) < 1e-6
+    blocked = to_target(cube('red', 0, 0, ok0=False, ok90=False), (0, 0), A, T, 0.0, 1.0)
+    assert not blocked.graspable
+
+
+def test_choose_prefers_cube_far_from_others():
+    targets = [Target('red', 0, 0, [0.0]), Target('blue', 30, 0, [0.0]),
+               Target('red', 200, 0, [0.0]), Target('red', 100, 100, [])]
+    assert choose(targets, 'red') is targets[2]
+    assert choose(targets, 'green') is None
+    assert choose([targets[3]], 'red') is None          # 막힌 큐브뿐이면 고르지 않는다
+
+
+def test_merge_targets_dedups_within_distance():
+    old = [Target('red', 0, 0, []), Target('blue', 50, 0, [0.0])]
+    new = [Target('red', 8, 6, [10.0]), Target('red', 40, 0, [0.0]), Target('blue', 55, 0, [])]
+    merged = merge_targets(old, new, 15.0)
+    assert len(merged) == 3
+    assert merged[0].graspable              # 같은 큐브면 잡을 수 있다고 본 쪽을 남긴다
+    assert merged[1].graspable              # 잡을 수 있던 것은 그대로 둔다
+
+
+def test_supplies_all_when_enough(tmp_path):
+    stacked = []
+    scene = [cube('yellow', 0, 0), cube('yellow', 60, 0), cube('red', 0, 60)]
+    supply, _, _, lines = make(tmp_path, [scene], stack=stacked.append)
+    result = supply.supply(['yellow', 'yellow'])
+    assert result.status == OK and result.placed == 2 and result.shortage == 0
+    assert result.found == 2 and stacked == [1, 2]
+    assert len(result.pick_history) == 2
+    assert sum('P_STACK2_PICKUP (큐브 쥔 채)' in line for line in lines) == 2
+
+
+def test_returns_shortage_when_box_runs_out(tmp_path):
+    stacked = []
+    scenes = [[cube('yellow', 0, 0)], [cube('red', 50, 50)]]       # 하나 집고 나면 노랑이 없다
+    supply, _, _, _ = make(tmp_path, scenes, stack=stacked.append)
+    result = supply.supply(['yellow', 'yellow', 'yellow'])
+    assert result.ok and result.placed == 1 and result.shortage == 2 and stacked == [1]
+
+
+def test_blocked_cubes_are_counted_but_not_picked(tmp_path):
+    scene = [cube('blue', 0, 0, ok0=False, ok90=False)]
+    supply, _, _, lines = make(tmp_path, [scene])
+    result = supply.supply(['blue'])
+    assert result.ok and result.found == 1 and result.blocked == 1
+    assert result.placed == 0 and result.shortage == 1
+    assert not any('상자 2 집기' in line for line in lines)
+    # 첫 자세에서 못 잡으면 다른 자세 두 곳에서 다시 본다
+    assert any('P_SCAN_BOX2_1' in line for line in lines) and any('P_SCAN_BOX2_2' in line for line in lines)
+
+
+def test_pick_goes_down_from_above_with_turn(tmp_path):
+    supply, _, pts, lines = make(tmp_path, [[cube('green', 10.0, 20.0, yaw=30.0, ok90=False)]])
+    result = supply.supply(['green'])
+    assert result.placed == 1
+    pick = supply.pick_pose(Target('green', 1.0, 2.0, [15.0]), 15.0)
+    assert pick[:3] == [1.0, 2.0, float(pts['Z_TRAY_PICK'])]
+    assert abs(pick[5] - (pts.pose('P_BOX2_DROP')[5] + 15.0)) < 1e-6
+    wrapped = supply.pick_pose(Target('green', 1.0, 2.0, [-30.0]), -30.0)
+    assert -180.0 <= wrapped[5] <= 180.0          # rz 는 -180~180 을 벗어나지 않는다
+    moves = [line for line in lines if '상자 2 집' in line]
+    assert ['위' in m for m in moves] == [True, False, True]
+    above_z = float(pts['Z_TRAY_PICK']) + float(pts['APPROACH_OFFSET'])
+    assert f'{above_z:.1f}' in moves[0]
+
+
+def test_grip_failure_rescans_then_gives_up(tmp_path):
+    supply, robot, pts, lines = make(tmp_path, [[cube('red', 0, 0)]])
+    robot.sim_grip_results = [False, False, False]
+    result = supply.supply(['red'])
+    assert result.status == GRIP_FAILED and result.placed == 0 and result.retries == 3
+    assert sum('상자 2 집기' in line for line in lines) == 3
+    assert robot.grip_pos() == float(pts['GRIP_OPEN_PCT'])
+
+
+def test_grip_retry_succeeds(tmp_path):
+    stacked = []
+    supply, robot, _, _ = make(tmp_path, [[cube('red', 0, 0)]], stack=stacked.append)
+    robot.sim_grip_results = [False, True]
+    result = supply.supply(['red'], first_layer=2)
+    assert result.ok and result.placed == 1 and result.retries == 1 and stacked == [2]
+
+
+def test_no_vision_is_an_error(tmp_path):
+    supply, _, _, _ = make(tmp_path, [None])
+    result = supply.supply(['red'])
+    assert result.status == NO_VISION and result.placed == 0
