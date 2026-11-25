@@ -1,0 +1,203 @@
+"""김예은 파트: 상자 1 에서 글자 큐브 하나 집기 (설계서 1장).
+
+흐름 (큐브 하나)
+  P_SCAN_BOX1_0 에서 촬영 → 로봇 좌표로 변환 → 필요한 글자 중 집을 큐브 고르기 (letter_select)
+  → 열린 축에 따라 집는 계획 (letter_pose.plan_grasp)
+     · 위·아래 면이 열림: 바로 집는다 (rz 하나)
+     · 좌·우 면만 열림 : 그 방향으로 집어 P_REORIENT 에 같은 rz 로 내려놓고, 위·아래 면으로 다시 집는다
+  → 접근점(Z_TRAY_PICK + APPROACH_OFFSET)으로 내려가 집기 → 올라와 파지 확인 (실패하면 다시 스캔, 최대 MAX_GRIP_RETRY)
+집은 큐브를 쥔 채 접근 높이에서 끝난다. 놓기는 다음 단계(letter_arrange)가 한다.
+pick_and_put_back 은 집어서 올렸다가 제자리에 내려놓는 시험용이다.
+
+이 파일은 ROS 를 모른다 (supply.py, conv_arrange.py 와 같은 모양). 비전은 함수로 받는다.
+  detect() -> [Seen] 또는 None : 지금 카메라에 보이는 글자 큐브 (fr5_vision/letter_scan.py, 카메라 기준 mm)
+카메라 → 로봇 변환은 points.yaml 의 BOX1_CAM_A, BOX1_CAM_T (tools/calib/set_box1_cam.py). 없으면 움직이지 않는다.
+"""
+import time
+from collections import Counter
+from dataclasses import dataclass
+
+from . import cam_map
+from .letter_pose import check_fingers_across_row, plan_grasp
+from .letter_select import BLOCKED, Candidate, choose, open_faces
+from .robot_io import offset_pose
+
+OK = 'OK'
+NO_VISION = 'NO_VISION'        # 카메라에서 답이 없음
+NOT_FOUND = 'NOT_FOUND'        # 필요한 글자가 상자에서 안 보임
+NEED_PUSH = 'NEED_PUSH'        # 필요한 글자는 있지만 전부 막혀 있어 밀어야 함
+GRIP_FAILED = 'GRIP_FAILED'    # 다시 스캔해 가며 재시도했지만 못 잡음
+
+SCAN_POINTS = ['P_SCAN_BOX1_0', 'P_SCAN_BOX1_1', 'P_SCAN_BOX1_2']
+SETTLE_S = 0.5                 # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
+
+
+class CalibrationMissing(RuntimeError):
+    """상자 1 카메라 → 로봇 변환(BOX1_CAM_A/T)이 아직 없다."""
+
+
+@dataclass
+class PickResult:
+    status: str
+    label: str = ''
+    kind: str = ''             # DIRECT 또는 REGRASP
+    x: float = 0.0             # 집은 자리 (base mm)
+    y: float = 0.0
+    final_rz: float = 0.0      # 마지막으로 집은 손목 각도 (글자 위·아래 면을 잡음)
+    place_rz: float = 0.0      # 이 큐브를 판 1 에 놓을 때 손목 각도 (집은 방향에 맞춰 PLACE_RZ_DEG 또는 +180°)
+    regrasped: bool = False
+    retries: int = 0
+    duration_s: float = 0.0
+
+    @property
+    def ok(self):
+        return self.status == OK
+
+
+class LetterPick:
+    def __init__(self, robot, points, detect, log=print, on_target=None):
+        self.on_target = on_target     # (Candidate, GraspPlan) 집을 큐브를 고르면 부른다 (화면에 표시하는 용도)
+        self.robot = robot
+        self.pts = points
+        self.detect = detect
+        self.log = log
+        # 줄과 직각으로 닫히는 놓는 자세가 아니면 집는 계획의 전제가 깨진다 → 시작할 때 막는다
+        check_fingers_across_row(float(points['PLACE_RZ_DEG']), float(points['LETTER_UP_DEG']),
+                                 float(points['GRIP_AXIS_DEG']), float(points['P_BOX2_DROP']['p'][5]),
+                                 float(points['GRIP_TURN_SIGN']), strict=True)
+        ref = points.pose('P_SLOT1_1')
+        self.orient = (ref[3], ref[4])          # 손끝이 아래를 보는 자세 (rx, ry)
+        self.carry_pose = None                  # 집은 뒤 로봇이 서 있는 접근 자세
+        self.scan_rz = None                     # 마지막으로 찍은 스캔 자세의 TCP rz (손목이 덜 돌게 집는 방향을 고른다)
+
+    # ---------------------------------------------------------------- 스캔
+    def _calibration(self):
+        A, T = self.pts.get('BOX1_CAM_A'), self.pts.get('BOX1_CAM_T')
+        if A is None or T is None:
+            raise CalibrationMissing('BOX1_CAM_A/T 가 비어 있다. tools/calib/set_box1_cam.py 로 먼저 잰다')
+        return A, T
+
+    def scan(self, point='P_SCAN_BOX1_0'):
+        """한 스캔 자세에서 찍어 Candidate(로봇 좌표) 목록을 만든다. 카메라에서 답이 없으면 None."""
+        A, T = self._calibration()
+        self.robot.move_point(point)
+        time.sleep(0 if self.robot.dry_run else SETTLE_S)
+        tcp = self.robot.tcp_pose()
+        self.scan_rz = tcp[5]
+        seen = self.detect()
+        if seen is None:
+            return None
+        out = []
+        for s in seen:
+            x, y = cam_map.to_base((s.x, s.y), tcp[:2], A, T)
+            up_base = cam_map.angle_to_base(s.up, A)
+            ud, lr = open_faces(s.up, s.yaw, s.ok0, s.ok90)
+            out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'seen': s}))
+        return out
+
+    def find(self, needed):
+        """필요한 글자를 찾는다. 첫 자세에서 집을 수 있는 게 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN).
+
+        반환: (Candidate 목록 또는 None, 집을 큐브 또는 None)
+        """
+        cands = self.scan(SCAN_POINTS[0])
+        if cands is None:
+            return None, None
+        dedup = float(self.pts.get('DEDUP_DIST', 15.0))
+        for point in SCAN_POINTS[1:1 + int(self.pts.get('MAX_RESCAN', 2))]:
+            if choose(cands, needed) is not None:
+                break
+            more = self.scan(point)
+            if more:
+                cands += [m for m in more if all(m.label != c.label or (m.x - c.x) ** 2 + (m.y - c.y) ** 2
+                                                  > dedup ** 2 for c in cands)]
+        return cands, choose(cands, needed)
+
+    # ---------------------------------------------------------------- 집기
+    def _pose(self, x, y, z, rz):
+        return [x, y, z, self.orient[0], self.orient[1], rz]
+
+    def _grasp(self, x, y, z, rz, what):
+        """(x, y) 위 접근점 → z 로 내려가 집기 → 접근점까지 들어 올려 파지 확인. 못 잡으면 손을 벌린다."""
+        pick = self._pose(x, y, z, rz)
+        above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
+        self.robot.open()
+        self.robot.movel(above, what=f'{what} 위')
+        self.robot.movel(pick, vel=self.robot.vel_pick, what=f'{what} 집기')
+        self.robot.close_grip()
+        self.robot.movel(above, vel=self.robot.vel_pick, what=f'{what} 들기')
+        if self.robot.grip_ok():
+            self.carry_pose = above
+            return True
+        self.robot.open()
+        return False
+
+    def _reorient(self, plan, pick):
+        """좌·우 면으로 집은 큐브를 P_REORIENT 에 내려놓고 위·아래 면으로 다시 집는다. 반환: 잡았는지."""
+        spot = self.pts.get('P_REORIENT')
+        if spot is None:
+            raise RuntimeError('P_REORIENT 가 비어 있다 (재잡기용 빈 자리를 티칭해야 한다)')
+        sx, sy, sz = self.pts.pose('P_REORIENT')[:3]
+        if not self._grasp(pick.x, pick.y, float(self.pts['Z_TRAY_PICK']), plan.first_rz, '좌·우 면으로'):
+            return False
+        # 같은 손목 각도로 내려놓으면 큐브 방향이 그대로다 → 다시 잡는 각도는 plan.final_rz
+        down = self._pose(sx, sy, sz, plan.first_rz)
+        above = offset_pose(down, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
+        self.robot.movel(above, what='P_REORIENT 위')
+        self.robot.movel(down, vel=self.robot.vel_pick, what='P_REORIENT 내려놓기')
+        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
+        self.robot.movel(above, vel=self.robot.vel_pick, what='P_REORIENT 위 (후퇴)')
+        return self._grasp(sx, sy, sz, plan.final_rz, '위·아래 면으로 다시')
+
+    def pick(self, needed):
+        """필요한 글자(Counter 또는 {글자: 개수}) 중 하나를 집는다. 큐브를 쥔 채 접근 높이에서 끝난다."""
+        t0 = time.monotonic()
+        needed = Counter(needed)
+        max_retry = int(self.pts.get('MAX_GRIP_RETRY', 2))
+        retries = 0
+        for attempt in range(max_retry + 1):
+            cands, target = self.find(needed)
+            if cands is None:
+                return PickResult(NO_VISION, retries=retries)
+            if target is None:
+                present = [c for c in cands if needed.get(c.label, 0) > 0]
+                status = NEED_PUSH if present and all(c.kind == BLOCKED for c in present) else NOT_FOUND
+                self.log(f'집을 큐브 없음: {status} ({len(present)}개 중 집을 수 있는 것 0)')
+                return PickResult(status, retries=retries)
+            info = target.ref
+            plan = plan_grasp(info['up_base'], target.open_up_down, target.open_left_right,
+                              float(self.pts['PLACE_RZ_DEG']), float(self.pts['LETTER_UP_DEG']),
+                              ref_rz_deg=self.scan_rz)
+            self.log(f'{target.label} 집기 ({target.kind}): ({target.x:.1f}, {target.y:.1f}), 글자 위쪽 base '
+                     f'{info["up_base"]:.0f}°, 손목 {plan.final_rz:.1f}° (스캔 때 {self.scan_rz:.1f}°)'
+                     + (f' (먼저 {plan.first_rz:.1f}°)' if plan.regrasp else '')
+                     + f', 판에 놓을 때 rz {plan.place_rz:.1f}°')
+            if self.on_target is not None:
+                self.on_target(target, plan)
+            if plan.regrasp:
+                ok = self._reorient(plan, target)
+            else:
+                ok = self._grasp(target.x, target.y, float(self.pts['Z_TRAY_PICK']), plan.final_rz, target.label)
+            if ok:
+                return PickResult(OK, target.label, target.kind, target.x, target.y, plan.final_rz,
+                                  plan.place_rz, plan.regrasp, retries, time.monotonic() - t0)
+            retries += 1
+            self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1}) → 다시 스캔')
+        return PickResult(GRIP_FAILED, retries=retries, duration_s=time.monotonic() - t0)
+
+    def pick_and_put_back(self, needed, hold_s=1.5):
+        """집어서 올려 잠깐 든 뒤 같은 자리에 내려놓는다 (로봇 첫 시험용). 판에는 놓지 않는다."""
+        res = self.pick(needed)
+        if not res.ok:
+            return res
+        if not self.robot.dry_run:
+            time.sleep(hold_s)
+        down = self._pose(res.x, res.y, float(self.pts['Z_TRAY_PICK']), res.final_rz)
+        if res.regrasped:           # 재잡기였다면 큐브는 P_REORIENT 에 있다
+            sx, sy, sz = self.pts.pose('P_REORIENT')[:3]
+            down = self._pose(sx, sy, sz, res.final_rz)
+        above = offset_pose(down, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
+        self.robot.movel(down, vel=self.robot.vel_pick, what='제자리에 내려놓기')
+        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
+        self.robot.movel(above, vel=self.robot.vel_pick, what='위로')
+        return res
