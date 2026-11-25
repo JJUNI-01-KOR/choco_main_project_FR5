@@ -1,0 +1,165 @@
+# letter_pick 시험. 로봇 대신 dry_run 인 RobotIO, 카메라 대신 가짜 detect 함수를 쓴다.
+# 실행: python3 -m pytest src/fr5_task/test/test_letter_pick.py
+import os
+import re
+import sys
+from collections import Counter
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, '..'))
+sys.path.insert(0, os.path.join(HERE, '..', '..', 'fr5_vision'))
+from fr5_task.letter_pick import (GRIP_FAILED, NEED_PUSH, NO_VISION, NOT_FOUND, OK,   # noqa: E402
+                                  CalibrationMissing, LetterPick)
+from fr5_task.points import Points                                                   # noqa: E402
+from fr5_task.robot_io import RobotIO                                                # noqa: E402
+from fr5_vision.letter_scan import Seen                                              # noqa: E402
+
+POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
+# 시험용 변환: 카메라 x → base -x, 카메라 y → base +y (위에서 본 사진은 base 와 x 가 뒤집힘)
+CAL = {'BOX1_CAM_A': '[[-1.0, 0.0], [0.0, 1.0]]', 'BOX1_CAM_T': '[0.0, 0.0]',
+       'P_REORIENT': '{p: [-700.0, 200.0, 0.0, -0.79, -1.06, -88.85], user: 0}'}
+
+
+def points(tmp_path, calibrated=True, reorient=True):
+    """points.yaml 의 상자 1 변환·재잡기 자리를 시험용으로 고정한다 (실측값이 들어 있어도 시험은 같은 결과)."""
+    text = open(POINTS, encoding='utf-8').read()
+    values = dict(CAL)
+    if not calibrated:
+        values['BOX1_CAM_A'] = values['BOX1_CAM_T'] = 'null'
+    if not reorient:
+        values['P_REORIENT'] = 'null'
+    for key, value in values.items():
+        text, n = re.subn(rf'(?m)^(\s*){key}:.*$', rf'\g<1>{key}: {value}', text)
+        assert n == 1, key
+    path = tmp_path / 'points.yaml'
+    path.write_text(text, encoding='utf-8')
+    return Points(str(path))
+
+
+def seen(label, x, y, up=-90.0, yaw=0.0, ok0=True, ok90=True):
+    return Seen(label, x, y, 380.0, yaw, up, ok0, ok90)
+
+
+def make(tmp_path, scenes, **kw):
+    pts = points(tmp_path, **kw)
+    lines = []
+    robot = RobotIO(pts, dry_run=True, log=lines.append)
+    queue = list(scenes)
+    detect = lambda: queue.pop(0) if len(queue) > 1 else queue[0]       # noqa: E731
+    return LetterPick(robot, pts, detect, log=lines.append), robot, pts, lines
+
+
+def moves(lines):
+    """dry_run 로그에서 직선 이동(MoveL) 자세 [x, y, z, rx, ry, rz] 목록. 로그는 '[dry_run] <이름>: P[...] vel'."""
+    out = []
+    for line in lines:
+        m = re.search(r'\[dry_run\] [^:]+: P\[([^\]]+)\] vel', line)
+        if m:
+            out.append([float(v) for v in m.group(1).split(',')])
+    return out
+
+
+def test_refuses_to_move_without_calibration(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]], calibrated=False)
+    with pytest.raises(CalibrationMissing):
+        pick.pick({'E': 1})
+    assert not moves(lines)
+
+
+def test_direct_pick_goes_to_converted_position_with_up_down_grip(tmp_path):
+    # 글자 위쪽이 사진 위(-90°): 큐브 y축(90°) 방향이 위·아래라서 ok90 이 열려 있어야 바로 집는다
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 10.0, 20.0, up=-90.0, yaw=0.0, ok0=False, ok90=True)]])
+    res = pick.pick({'E': 1})
+    assert res.ok and res.kind == 'DIRECT' and not res.regrasped
+    m = moves(lines)
+    above, down, up = m[0], m[1], m[2]
+    # 카메라 (10, 20) → base (-10, 20), TCP 는 dry_run 에서 0
+    assert (res.x, res.y) == pytest.approx((-10.0, 20.0))
+    assert down[:3] == pytest.approx([-10.0, 20.0, float(pts['Z_TRAY_PICK'])], abs=0.06)   # 로그는 소수 첫째 자리
+    assert above[2] == pytest.approx(down[2] + 80.0, abs=0.06) and up == above
+    # 글자 위쪽 사진 -90° → base 에서 A 로 옮기면 -90° (y 는 그대로, 위쪽 = -y). 놓는 자세가 -88.85 이므로 rz 는 그대로
+    assert down[5] == pytest.approx(-88.85, abs=0.06)
+    assert any('gripper close' in l for l in lines) and not any('P_REORIENT' in l for l in lines)
+
+
+def test_regrasp_when_only_left_right_faces_are_open(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('L', 10.0, 20.0, up=-90.0, yaw=0.0, ok0=True, ok90=False)]])
+    res = pick.pick({'L': 1})
+    assert res.ok and res.kind == 'REGRASP' and res.regrasped
+    m = moves(lines)
+    first = [p for p in m if abs(p[2] - float(pts['Z_TRAY_PICK'])) < 0.06 and abs(p[0] + 10.0) < 0.06][0]
+    again = [p for p in m if abs(p[0] + 700.0) < 1e-6 and abs(p[2]) < 1e-6]
+    assert len(again) == 2                    # P_REORIENT 에 내려놓고, 같은 자리에서 다시 집음
+    drop_rz, regrasp_rz = again[0][5], again[1][5]
+    assert drop_rz == pytest.approx(first[5], abs=0.06)           # 같은 손목 각도로 내려놓는다 (큐브 방향 유지)
+    assert abs(((regrasp_rz - drop_rz + 180) % 360) - 180) == pytest.approx(90.0, abs=0.2)   # 다시 잡을 때는 90° 돌려서
+    assert res.final_rz == pytest.approx(regrasp_rz, abs=0.06)
+
+
+def test_prefers_direct_over_regrasp(tmp_path):
+    scene = [seen('E', 0, 0, ok0=True, ok90=False), seen('E', 100, 0, ok0=False, ok90=True)]
+    pick, *_ = make(tmp_path, [scene])
+    res = pick.pick({'E': 1})
+    assert res.kind == 'DIRECT' and res.x == pytest.approx(-100.0)
+
+
+def test_need_push_when_every_needed_cube_is_blocked(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('P', 0, 0, ok0=False, ok90=False)]])
+    res = pick.pick({'P': 1})
+    assert res.status == NEED_PUSH and not moves(lines)[2:]
+
+
+def test_not_found_and_no_vision(tmp_path):
+    pick, *_ = make(tmp_path, [[seen('E', 0, 0)]])
+    assert pick.pick({'Z': 1}).status == NOT_FOUND
+    pick, *_ = make(tmp_path, [None])
+    assert pick.pick({'E': 1}).status == NO_VISION
+
+
+def test_retries_after_failed_grip_then_succeeds(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    robot.sim_grip_results = [False, True]
+    res = pick.pick({'E': 1})
+    assert res.ok and res.retries == 1
+    robot.sim_grip_results = [False, False, False]
+    assert make(tmp_path, [[seen('E', 0, 0)]])[0].pick({'E': 1}).ok       # 새 로봇은 항상 성공
+
+
+def test_gives_up_after_max_retries(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    robot.sim_grip_results = [False] * 10
+    res = pick.pick({'E': 1})
+    assert res.status == GRIP_FAILED and res.retries == int(pts.get('MAX_GRIP_RETRY', 2)) + 1
+
+
+def test_rescans_other_pose_when_first_has_nothing_pickable(tmp_path):
+    first = [seen('E', 0, 0, ok0=False, ok90=False)]
+    second = [seen('E', 200, 0)]
+    pick, robot, pts, lines = make(tmp_path, [first, second])
+    res = pick.pick({'E': 1})
+    assert res.ok and res.x == pytest.approx(-200.0)
+    assert any('P_SCAN_BOX1_1' in l for l in lines)
+
+
+def test_pick_and_put_back_returns_cube_to_same_spot(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 10.0, 20.0)]])
+    res = pick.pick_and_put_back({'E': 1})
+    assert res.ok
+    m = moves(lines)
+    assert m[-2][:3] == pytest.approx(m[1][:3], abs=0.06)         # 제자리에 내려놓음
+    assert 'gripper open' in lines[-2] or any('gripper open' in l for l in lines[-3:])
+
+
+def test_regrasp_without_taught_reorient_spot_stops_with_clear_error(tmp_path):
+    pick, *_ = make(tmp_path, [[seen('L', 0, 0, ok0=True, ok90=False)]], reorient=False)
+    with pytest.raises(RuntimeError, match='P_REORIENT'):
+        pick.pick({'L': 1})
+
+
+def test_refuses_to_start_if_place_rz_would_close_fingers_along_the_row(tmp_path, monkeypatch):
+    pts = points(tmp_path)
+    pts._flat['PLACE_RZ_DEG'] = -179.656           # 지금 P_SLOT1_1 의 rz
+    with pytest.raises(ValueError, match='옆 큐브'):
+        LetterPick(RobotIO(pts, dry_run=True, log=lambda *_: None), pts, lambda: [])
