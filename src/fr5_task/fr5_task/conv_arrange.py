@@ -14,11 +14,13 @@
 import time
 from dataclasses import dataclass
 
+from .return_tray import DROP_APPROACH_DZ, DROP_OFFSETS
 from .robot_io import offset_pose
 
 OK = 'OK'
 LOST = 'LOST'                 # 제한 시간 안에 큐브가 끝단에 오지 않음
 GRIP_FAILED = 'GRIP_FAILED'   # 재시도까지 했지만 못 잡음
+OTHER = 'OTHER'               # 주문한 색이 아니라 상자 2 에 넣음 (11/25)
 
 
 @dataclass
@@ -28,6 +30,7 @@ class Result:
     retries: int = 0
     duration_s: float = 0.0
     arrive_s: float = 0.0     # 대기 시작부터 도착까지 걸린 시간
+    color: str = ''           # 벨트 끝에서 판정한 색 (판정하지 않았으면 빈 값)
 
     @property
     def ok(self):
@@ -36,18 +39,24 @@ class Result:
 
 class ConvArrange:
     def __init__(self, robot, points, wait_arrived, stop_conveyor=None,
-                 correct_pick=None, correct_stack=None, log=print):
+                 correct_pick=None, correct_stack=None, read_color=None, log=print):
         self.robot = robot
         self.pts = points
         self.wait_arrived = wait_arrived
         self.stop_conveyor = stop_conveyor or (lambda: None)
         self.correct_pick = correct_pick
         self.correct_stack = correct_stack
+        self.read_color = read_color      # () -> 방금 찍은 큐브의 색 이름 또는 None
+        self._dropped = 0                 # 상자 2 에 넣은 개수 (놓는 자리 돌려 쓰기)
         self.log = log
 
     # ---------------------------------------------------------------- 전체
-    def pick_and_stack(self, layer, end_at_box=True):
-        """큐브 1개를 벨트 끝에서 집어 탑의 layer 층(1~3)에 놓는다."""
+    def pick_and_stack(self, layer, end_at_box=True, want=None):
+        """큐브 1개를 벨트 끝에서 집어 탑의 layer 층(1~3)에 놓는다.
+
+        want 에 색 이름을 주면 그 색일 때만 쌓고, 다른 색이면 상자 2 에 넣고 OTHER 를 돌려준다.
+        색을 판정하지 못한 큐브도 쌓지 않는다. read_color 가 없으면 색을 보지 않고 쌓는다.
+        """
         if not 1 <= layer <= 3:
             raise ValueError('layer는 1~3')
         t0 = time.monotonic()
@@ -82,6 +91,16 @@ class ConvArrange:
             result.duration_s = time.monotonic() - t0
             return result
 
+        # 색 확인: 주문한 색이 아니면 쌓지 않고 상자 2 에 넣는다 (11/25)
+        if self.read_color is not None:
+            result.color = self.read_color() or ''
+            if want and result.color != want:
+                self.log(f'벨트 끝 색 {result.color or "판정 못 함"} ≠ 주문 색 {want} → 상자 2 에 넣기')
+                self._drop_in_box()
+                result.status = OTHER
+                result.duration_s = time.monotonic() - t0
+                return result
+
         # M2_STACK: 탑에 놓기
         self._place_on_stack(layer)
 
@@ -111,6 +130,29 @@ class ConvArrange:
         self.robot.close_grip()
         self.robot.movel(above, vel=self.robot.vel_pick, what='P_CONV_PICKUP (들기)')
         return self.robot.grip_ok()
+
+    # ---------------------------------------------------------------- 상자 2 에 넣기
+    def _drop_in_box(self):
+        """들고 있는 큐브를 상자 2 에 떨어뜨린다 (주문한 색이 아닌 큐브).
+
+        놓는 자리는 회수(return_tray)와 같은 세 점을 돌려 쓴다. 상자에 이미 큐브가 누워 있을 수 있어
+        P_BOX2_DROP 보다 BOX2_DROP_RAISE 만큼 높은 데서 놓는다 (큐브 바닥이 누운 큐브 윗면보다 위).
+        벨트 끝과 상자 2 는 손목 방향이 약 177° 달라 직선으로 못 간다. 판 2 위(P_STACK2_VIA)까지
+        관절 이동한 뒤, 회수가 쓰는 길 그대로 상자 2 위로 직선 이동한다.
+        """
+        offsets = self.pts.get('RETURN_DROP_OFFSETS', DROP_OFFSETS)
+        dx, dy = offsets[self._dropped % len(offsets)]
+        self._dropped += 1
+        base = self.pts.pose('P_BOX2_DROP')
+        above = offset_pose(base, dx, dy, DROP_APPROACH_DZ)
+        drop = offset_pose(base, dx, dy, float(self.pts.get('BOX2_DROP_RAISE', 20.0)))
+
+        if self.pts.get('P_STACK2_VIA') is not None:
+            self.robot.move_point('P_STACK2_VIA')
+        self.robot.movel(above, what='상자 2 위')
+        self.robot.movel(drop, vel=self.robot.vel_pick, what='상자 2 놓는 높이')
+        self.robot.open()
+        self.robot.movel(above, vel=self.robot.vel_pick, what='상자 2 위 (후퇴)')
 
     # ---------------------------------------------------------------- 쌓기
     def stack_pose(self, layer):
