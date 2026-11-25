@@ -3,6 +3,7 @@
 큐브 사방 면 바깥에 손가락이 들어갈 자리가 비었는지 depth 로 본다. ROS 를 모른다.
 
 판정 영역: 큐브 면에서 바깥으로 GAP_MIN(18 mm), 면을 따라 FINGER_WIDTH(20 mm). 큐브마다 4곳.
+  (영역 안쪽 MARGIN_MM 는 depth 번짐 때문에 보지 않는다)
   축 0  : 큐브의 x 방향(박스 w 방향, (cos r, sin r)). 영역 "0+", "0-" 가 양쪽 x 면
   축 90 : 큐브의 y 방향(h 방향, (-sin r, cos r)). 영역 "90+", "90-" 가 양쪽 y 면
   손가락은 축 방향으로 닫힌다. 한 축의 두 영역이 모두 비어야 그 축으로 잡을 수 있다
@@ -22,9 +23,14 @@ import numpy as np
 
 CUBE_MM = 25.0
 GAP_MIN_MM = 18.0          # points.yaml GAP_MIN
+# D435 depth 는 큐브 테두리에서 4~6 mm 폭으로 번진다. 영역을 면에서 바로 시작하면 큐브 자신의 번진
+# 가장자리를 "솟은 픽셀"로 세서 혼자 있는 큐브도 막힘이 된다(11/25 실물 장면 18개 중 16개가 막힘 → 마진 0). 6 mm 는 그 장면에서 벽 근처 면만 빨강으로 남는 값.
+# 그래서 영역의 안쪽 MARGIN_MM 는 보지 않는다(바깥 끝은 면에서 18 mm 그대로).
+# 이웃이 면에서 18 mm 안에 있으면 마진이 있어도 영역 대부분이 겹쳐서 막힘으로 남는다.
+MARGIN_MM = 6.0
 FINGER_WIDTH_MM = 20.0     # points.yaml FINGER_WIDTH (가정값)
 HEIGHT_MM = 10.0
-BLOCK_FRAC = 0.05
+BLOCK_FRAC = 0.10   # 설계서는 5 %. 실물 depth 노이즈(바닥에서도 6 % 안팎)에 걸려 비어 있는 면이 막힘이 되어 10 % 로 올림 (11/25)
 ZERO_FRAC = 0.5
 
 FACE_NAMES = ('0+', '0-', '90+', '90-')
@@ -107,7 +113,7 @@ def roi_mask_from_cubes(shape, cubes_xywhr, margin_px=80):
     return cv2.dilate(mask, np.ones((k, k), np.uint8))
 
 
-def _region_polygon(cx, cy, r, face, half_px, gap_px, width_px):
+def _region_polygon(cx, cy, r, face, half_px, gap_px, width_px, margin_px=0.0):
     ux, uy = math.cos(r), math.sin(r)
     vx, vy = -math.sin(r), math.cos(r)
     if face == 0:
@@ -118,7 +124,7 @@ def _region_polygon(cx, cy, r, face, half_px, gap_px, width_px):
         dx, dy, px_, py_ = vx, vy, ux, uy
     else:
         dx, dy, px_, py_ = -vx, -vy, ux, uy
-    near, far, hw = half_px, half_px + gap_px, width_px / 2.0
+    near, far, hw = half_px + margin_px, half_px + gap_px, width_px / 2.0
     pts = [(cx + dx * near + px_ * hw, cy + dy * near + py_ * hw),
            (cx + dx * far + px_ * hw, cy + dy * far + py_ * hw),
            (cx + dx * far - px_ * hw, cy + dy * far - py_ * hw),
@@ -126,19 +132,54 @@ def _region_polygon(cx, cy, r, face, half_px, gap_px, width_px):
     return np.array(pts, np.float32)
 
 
-def check_cube(depth_m, floor, xywhr, fx, cube_mm=CUBE_MM, gap_mm=GAP_MIN_MM, width_mm=FINGER_WIDTH_MM,
-               height_mm=HEIGHT_MM, block_frac=BLOCK_FRAC, zero_frac=ZERO_FRAC):
-    """큐브 하나의 잡기 판정. xywhr = (cx, cy, w, h, r[rad]) 픽셀, fx = 카메라 초점거리[px]."""
+def _geometry(floor, xywhr, fx, cube_mm, gap_mm, width_mm, margin_mm, principal):
+    """큐브 윗면 높이에서의 픽셀 크기로 영역 크기를 구한다.
+
+    돌려주는 값: (cx, cy, r, 큐브 절반, 틈, 폭, 면마다 마진 4개) [px]
+    면마다 마진 = depth 번짐(margin_mm) + 큐브 자신의 옆면이 영역으로 들어오는 폭.
+    화면 가운데에서 먼 큐브는 카메라가 가운데 쪽 옆면을 비스듬히 본다. 윗면이 아니라 바닥 자리는
+    가운데 쪽으로 cube_mm / 바닥깊이 비율만큼 당겨져 보이므로, 그 방향을 향한 면의 마진을 그만큼 늘린다.
+    """
     cx, cy, _w, _h, r = xywhr
-    z_top = floor.at(cx, cy) - cube_mm / 1000.0           # 큐브 윗면 깊이 [m]
+    z_floor = floor.at(cx, cy)
+    z_top = z_floor - cube_mm / 1000.0                    # 큐브 윗면 깊이 [m]
     mm_per_px = z_top * 1000.0 / fx
-    half_px, gap_px, width_px = (cube_mm / 2.0) / mm_per_px, gap_mm / mm_per_px, width_mm / mm_per_px
+    base_margin = margin_mm / mm_per_px
+    shift = np.array([principal[0] - cx, principal[1] - cy]) * (cube_mm / 1000.0 / z_floor)
+    ux, uy, vx, vy = math.cos(r), math.sin(r), -math.sin(r), math.cos(r)
+    outward = ((ux, uy), (-ux, -uy), (vx, vy), (-vx, -vy))
+    margins = [base_margin + max(0.0, float(shift[0] * d[0] + shift[1] * d[1])) for d in outward]
+    return (cx, cy, r, (cube_mm / 2.0) / mm_per_px, gap_mm / mm_per_px, width_mm / mm_per_px, margins)
+
+
+def region_polygons(floor, xywhr, fx, cube_mm=CUBE_MM, gap_mm=GAP_MIN_MM, width_mm=FINGER_WIDTH_MM,
+                    margin_mm=MARGIN_MM, principal=None):
+    """판정 영역 네 곳의 꼭짓점(픽셀). 순서 FACE_NAMES. 화면에 그려 보는 용도."""
+    if principal is None:
+        raise ValueError('principal(카메라 주점 (ppx, ppy))을 줘야 한다')
+    cx, cy, r, half_px, gap_px, width_px, margins = _geometry(floor, xywhr, fx, cube_mm, gap_mm,
+                                                              width_mm, margin_mm, principal)
+    return [_region_polygon(cx, cy, r, f, half_px, gap_px, width_px, min(margins[f], gap_px - 2.0))
+            for f in range(4)]
+
+
+def check_cube(depth_m, floor, xywhr, fx, cube_mm=CUBE_MM, gap_mm=GAP_MIN_MM, width_mm=FINGER_WIDTH_MM,
+               height_mm=HEIGHT_MM, block_frac=BLOCK_FRAC, zero_frac=ZERO_FRAC, margin_mm=MARGIN_MM,
+               principal=None):
+    """큐브 하나의 잡기 판정. xywhr = (cx, cy, w, h, r[rad]) 픽셀, fx = 카메라 초점거리[px].
+
+    principal: 카메라 주점 (ppx, ppy). 없으면 영상 가운데.
+    """
     h, w = depth_m.shape
+    principal = principal or (w / 2.0, h / 2.0)
+    cx, cy, r, half_px, gap_px, width_px, margins = _geometry(floor, xywhr, fx, cube_mm, gap_mm,
+                                                              width_mm, margin_mm, principal)
     vs, us = np.mgrid[0:h, 0:w]
     faces = []
     for face in range(4):
-        poly = _region_polygon(cx, cy, r, face, half_px, gap_px, width_px)
-        area = max(gap_px * width_px, 1.0)
+        margin_px = min(margins[face], gap_px - 2.0)
+        poly = _region_polygon(cx, cy, r, face, half_px, gap_px, width_px, margin_px)
+        area = max((gap_px - margin_px) * width_px, 1.0)
         mask = np.zeros((h, w), np.uint8)
         cv2.fillConvexPoly(mask, np.round(poly).astype(np.int32), 1)
         inside = mask > 0

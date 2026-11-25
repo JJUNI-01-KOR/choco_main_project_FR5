@@ -156,3 +156,56 @@ def test_off_center_cube_on_tilted_floor_needs_plane_fit(cx):
     fixed = check_cube(depth, FloorPlane(0, 0, Z0), cube, FX)
     if cx < 320:                        # 왼쪽은 바닥이 더 가깝다 → 고정 깊이로는 전부 막힘으로 오판
         assert all(fixed.blocked)
+
+
+def fatten(depth, px=7):
+    """가까운 물체(큐브)가 바깥으로 px 만큼 부풀어 보이는 depth 번짐을 흉내낸다 (최솟값 필터)."""
+    return cv2.erode(depth, np.ones((2 * px + 1, 2 * px + 1), np.uint8))
+
+
+@pytest.mark.parametrize('r', [0.0, math.radians(35)])
+def test_depth_smear_of_isolated_cube_is_not_counted_as_neighbor(r):
+    depth, cube = scene(r)
+    depth = fatten(depth, 7)                      # 약 4.7 mm: 실물 D435 의 가장자리 번짐 정도
+    assert check(depth, cube).blocked == (False,) * 4
+    # 마진 0 이면 부푼 가장자리를 이웃으로 오판한다 (11/25 실물 장면에서 18개 중 16개가 막힘이던 원인)
+    zero = check_cube(depth, fit_floor(depth), cube, FX, margin_mm=0.0)
+    assert all(zero.blocked)
+
+
+def test_close_neighbor_still_blocks_with_margin_and_smear():
+    depth, cube = scene(0.0, [(0, 10.0)])         # 면에서 10 mm: 18 mm 영역 안
+    res = check(fatten(depth, 7), cube)
+    assert res.blocked == (True, False, False, False)
+
+
+def scene_with_side_face(cx, cy):
+    """화면 가운데에서 먼 큐브: 윗면 아래로 가운데 쪽 옆면이 같이 찍힌다 (윗면 + 바닥 자리의 볼록 껍질)."""
+    depth = make_floor(0.0)
+    top = np.array([[cx + a, cy + b] for a in (-18, 18) for b in (-18, 18)], np.float32)   # 윗면(40 px)
+    center = np.array([W / 2.0, H / 2.0])
+    # 바닥 자리는 가운데 쪽으로 cube / 바닥깊이 = 0.025 / 0.40 만큼 당겨져 보인다
+    base = (top - center) * (1 - 0.025 / Z0) + center
+    hull = cv2.convexHull(np.vstack([top, base]).astype(np.float32))
+    m = np.zeros(depth.shape, np.uint8)
+    cv2.fillConvexPoly(m, np.round(hull).astype(np.int32), 1)
+    depth[m > 0] -= 0.015                     # 옆면: 바닥보다 15 mm 높게 보임 (10 mm 이상이라 솟은 것으로 셈)
+    mt = np.zeros(depth.shape, np.uint8)
+    cv2.fillConvexPoly(mt, np.round(top).astype(np.int32), 1)
+    depth[mt > 0] -= 0.010                    # 윗면은 25 mm
+    return depth, (cx, cy, 40.0, 40.0, 0.0)
+
+
+@pytest.mark.parametrize('cx,cy', [(560, 60), (80, 60), (540, 420)])
+def test_own_side_face_far_from_image_center_is_not_a_blocker(cx, cy):
+    depth, cube = scene_with_side_face(cx, cy)
+    assert check(depth, cube).blocked == (False,) * 4
+
+
+def test_side_face_correction_matters():
+    from fr5_vision.grasp_checker import FloorPlane
+    depth, cube = scene_with_side_face(560, 60)
+    floor = FloorPlane(0.0, 0.0, Z0)
+    # 보정이 없다면(주점을 큐브 자리에 둔다 = 옆면이 안 보이는 가정) 가운데 쪽 면이 막힘으로 나온다
+    naive = check_cube(depth, floor, cube, FX, principal=(560, 60))
+    assert any(naive.blocked)
