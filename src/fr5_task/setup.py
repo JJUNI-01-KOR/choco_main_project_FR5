@@ -21,6 +21,7 @@ setup(
     entry_points={
         'console_scripts': [
             'stack_test = fr5_task.stack_test:main',
+            'return_test = fr5_task.return_test:main',
         ],
     },
 )
