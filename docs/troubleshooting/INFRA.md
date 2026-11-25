@@ -8,6 +8,8 @@
 | TS-INFRA-02 | 출력을 파일로 보내면 결과가 사라짐 | MAJOR | RESOLVED |
 | TS-INFRA-03 | 멈춘 줄 알았던 학습이 계속 돌아 학습 2개가 동시 실행 | MAJOR | RESOLVED |
 | TS-INFRA-04 | Isaac Sim 학습이 `kill`(SIGTERM)로 안 꺼짐 | MINOR | WORKAROUND |
+| TS-INFRA-05 | PC 전원 종료로 학습이 중간에 끊김 | MINOR | RESOLVED |
+| TS-INFRA-06 | ROS가 깔린 PC에서 pytest 실행 오류 | MINOR | WORKAROUND |
 
 ---
 
@@ -62,7 +64,37 @@
 ## TS-INFRA-04 Isaac Sim 학습이 `kill`(SIGTERM)로 안 꺼짐
 
 - 심각도 MINOR / 상태 WORKAROUND / 2026-11-25
-- **증상**: `kill <PID>` 후 30초가 지나도 프로세스가 남음 (상태 `Rl`, GPU 사용률 0%). 3번 모두 같음
+- **증상**: `kill <PID>` 후 30초가 지나도 프로세스가 남음 (상태 `Rl`, GPU 사용률 0%). 4번 모두 같음 (11/26까지)
 - **원인 (미확인)**: Isaac Sim 종료 처리 중 멈추는 것으로 보임
 - **조치**: 30초 기다린 뒤 남아 있으면 `kill -9 <PID>`. 모델이 저장된 직후(iteration 번호가 9로 끝날 때)에 종료
 - **검증**: 강제 종료 후 저장 모델(`model_79.pt`)을 불러와 iteration 79 확인, 이어서 학습(`--resume`) 정상
+
+## TS-INFRA-05 PC 전원 종료로 학습이 중간에 끊김
+
+- 심각도 MINOR / 상태 RESOLVED / 2026-11-26
+- **증상**: 학습 로그가 iteration 264(22:47)에서 오류 없이 멈춤. 다시 확인했을 때 학습 프로세스가 없음
+- **증거**: `journalctl -b -1` 마지막 기록
+  ```
+  22:49:26 systemd[1]: Reached target System Shutdown.
+  22:49:26 systemd[1]: systemd-poweroff.service: Deactivated successfully.
+  ```
+  다음 부팅 23:37. 메모리 부족·GPU 오류 기록 없음
+- **원인 (확인됨)**: PC 정상 전원 종료 (절전은 TS-INFRA-01 이후 꺼져 있음)
+- **조치**: 마지막 저장 모델(`model_259`)부터 `--resume`으로 이어서 학습. 버려진 분량은 iteration 260~264 (약 11분)
+- **배운 점**: 10 iteration마다 저장해 두면 중간에 끊겨도 손실이 작음. 오래 걸리는 학습 중에는 PC를 끄지 않도록 팀에 알림
+
+## TS-INFRA-06 ROS가 깔린 PC에서 pytest 실행 오류
+
+- 심각도 MINOR / 상태 WORKAROUND / 2026-11-26
+- **증상**: `python3 -m pytest src/fr5_task/test/...` 실행 시 시험을 모으기 전에 오류
+  ```
+  pluggy._manager.PluginValidationError: Plugin 'launch_testing' for hook 'pytest_pycollect_makemodule'
+  ModuleNotFoundError: No module named 'lark'
+  ```
+- **원인 (확인됨)**: ROS 2 Humble 환경의 pytest 플러그인(`launch_testing`)이 자동으로 불러와지며 설치된 pytest 버전과 맞지 않음
+- **조치**: 플러그인 자동 로드를 끄고 실행
+  ```bash
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest src/fr5_task/test
+  ```
+- **검증**: fr5_task 시험 113개 통과 + `test_push_geom.py` (torch 없는 파이썬에서는 건너뜀, torch 있는 환경에서 5개 통과)
+
