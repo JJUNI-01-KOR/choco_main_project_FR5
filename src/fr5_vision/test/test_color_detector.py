@@ -45,6 +45,63 @@ def test_counts_same_color_cubes_separately():
     assert [d.label for d in detect_colors(img, DEFAULT_HSV)] == ['purple'] * 3
 
 
+# 같은 색 큐브가 맞붙으면 한 덩어리로 보인다. 개수만큼 나눠 각각의 중심을 돌려줘야 한다.
+def test_splits_touching_same_color_cubes_in_a_row():
+    img = blank()
+    for i in range(3):
+        draw_cube(img, 300 + SIDE * i, 240, 'green')
+    found = sorted(detect_colors(img, DEFAULT_HSV), key=lambda d: d.u)
+    assert [d.label for d in found] == ['green'] * 3
+    for i, d in enumerate(found):
+        assert abs(d.u - (300 + SIDE * i)) < 2.0 and abs(d.v - 240) < 2.0
+
+
+def test_splits_touching_cubes_when_rotated():
+    img = blank()
+    box = cv2.boxPoints(((400, 240), (SIDE * 2, SIDE), 30.0))         # 30° 돌아간 두 개
+    cv2.fillPoly(img, [np.round(box).astype(np.int32)], BGR['red'])
+    found = detect_colors(img, DEFAULT_HSV)
+    assert len(found) == 2
+    assert abs(np.mean([d.u for d in found]) - 400) < 2.0
+    assert all(abs(d.yaw - 30.0) < 3.0 for d in found)
+
+
+def test_splits_two_by_two_block():
+    img = blank()
+    cv2.rectangle(img, (300, 200), (300 + 2 * SIDE - 1, 200 + 2 * SIDE - 1), BGR['blue'], -1)
+    assert len(detect_colors(img, DEFAULT_HSV)) == 4
+
+
+# ㄱ자로 붙은 세 개: 사각형의 빈 칸은 큐브로 세지 않는다.
+def test_split_skips_empty_cell_of_l_shape():
+    img = blank()
+    for u, v in ((300, 200), (300 + SIDE, 200), (300, 200 + SIDE)):
+        draw_cube(img, u, v, 'purple')
+    assert len(detect_colors(img, DEFAULT_HSV)) == 3
+
+
+# 계단 모양으로 붙은 세 개 (11/25 실제 사진에서 통째로 빠졌던 배치).
+def test_splits_staircase_of_three():
+    img = blank()
+    centers = [(300 + SIDE, 200), (300, 200 + SIDE), (300, 200 + 2 * SIDE)]
+    for u, v in centers:
+        draw_cube(img, u, v, 'orange')
+    found = detect_colors(img, DEFAULT_HSV)
+    assert len(found) == 3
+    for u, v in centers:
+        assert any(abs(d.u - u) < 3.0 and abs(d.v - v) < 3.0 for d in found)
+
+
+# 깊이가 있으면 큐브 한 변의 픽셀 수를 거리로 계산한다 (25 mm × fx ÷ z). 더 높이서 찍어 작게 보여도 나뉜다.
+def test_split_uses_depth_for_cube_size():
+    img = blank()
+    side = 30                                           # z = 500 mm 에서 25 mm 큐브
+    cv2.rectangle(img, (300, 200), (300 + 2 * side - 1, 200 + side - 1), BGR['orange'], -1)
+    depth = np.full((H, W), 525, np.uint16)
+    depth[200:200 + side, 300:300 + 2 * side] = 500
+    assert len(detect_colors(img, DEFAULT_HSV, depth=depth, K=K)) == 2
+
+
 # 빨강은 색상값이 0 근처와 180 근처로 나뉜다. 둘 다 빨강이어야 한다.
 def test_red_on_both_sides_of_hue_wrap():
     img = blank()
@@ -57,7 +114,7 @@ def test_yaw_is_folded_into_plus_minus_45():
     for angle, expected in ((20.0, 20.0), (70.0, -20.0), (0.0, 0.0)):
         img = blank()
         draw_cube(img, 400, 240, 'blue', angle, side=80)
-        (d,) = detect_colors(img, DEFAULT_HSV, max_area=20000)
+        (d,) = detect_colors(img, DEFAULT_HSV, max_area=20000, cube_px=80)
         assert abs(d.yaw - expected) < 2.0
 
 
@@ -102,6 +159,25 @@ def test_center_uses_top_face_only_when_depth_given():
     assert abs(d.u - 321.5) < 2.0
     (d2,) = detect_colors(img, DEFAULT_HSV)            # depth 없으면 덩어리 전체의 중심
     assert d2.u > 328
+
+
+# 상자 밖 먼 곳의 물체는 색이 맞아도 큐브가 아니다. 그 거리에서 큐브가 보일 크기보다 훨씬 크면 버린다.
+def test_ignores_far_object_too_big_to_be_a_cube():
+    img = blank()
+    cv2.rectangle(img, (600, 400), (625, 425), BGR['green'], -1)       # 26 px 정사각형
+    depth = np.full((H, W), 975, np.uint16)
+    depth[400:426, 600:626] = 950                       # 950 mm 에서 25 mm 큐브는 16 px
+    assert detect_colors(img, DEFAULT_HSV, depth=depth, K=K) == []
+    assert len(detect_colors(img, DEFAULT_HSV)) == 1    # 깊이가 없으면 구분할 수 없다 (roi 로 막는다)
+
+
+# 깊이 영상을 줬는데 그 자리에서 깊이를 못 읽으면 (0) 큐브로 보지 않는다.
+def test_ignores_blob_without_depth_reading():
+    img = blank()
+    draw_cube(img, 300, 200, 'green')
+    depth = np.full((H, W), 400, np.uint16)
+    depth[150:250, 250:350] = 0
+    assert detect_colors(img, DEFAULT_HSV, depth=depth, K=K) == []
 
 
 def test_no_depth_means_no_camera_coordinates():
