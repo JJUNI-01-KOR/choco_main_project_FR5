@@ -6,9 +6,10 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-from fr5_task.letter_pose import (angle_diff, calibrate_cam_yaw, check_place_config,   # noqa: E402
-                                  closing_axis_deg, grasp_rz, image_up_to_base,
-                                  nearest_equivalent, plan_grasp, upright_after_place)
+from fr5_task.letter_pose import (angle_diff, calibrate_cam_yaw, check_fingers_across_row,   # noqa: E402
+                                  check_place_config, closing_axis_deg, finger_axis_deg,
+                                  grasp_rz, image_up_to_base, nearest_equivalent, plan_grasp,
+                                  suggest_place_rz, upright_after_place)
 
 PLACE_RZ = -179.656     # P_SLOT1_1 의 rz
 FACE = 90.0             # 글자 위쪽이 base +y 를 향하게 (예시)
@@ -97,3 +98,22 @@ def test_plan_left_right_picks_rz_near_current_wrist():
 
 def test_plan_returns_none_when_both_axes_blocked():
     assert plan_grasp(0.0, False, False, PLACE_RZ, FACE) is None
+
+
+# 11/25 실측 (권오민): P_BOX2_DROP rz -178.85 에서 손가락이 base x(0°)로 벌어지고, rz 를 + 로 돌리면 + 로 돈다
+REF = dict(grip_axis_deg=0.0, ref_rz_deg=-178.85, turn_sign=1.0)
+
+
+def test_current_slot_pose_closes_fingers_along_the_row():
+    # 줄이 base x 방향이고 글자 위쪽이 -y 라서, 손가락은 y 축(90°)으로 닫혀야 한다.
+    # 지금 P_SLOT1_1 의 rz(-179.656)는 x 축으로 닫혀 줄과 나란하다 → 옆 큐브와 부딪힌다.
+    assert finger_axis_deg(-179.656, **REF) == pytest.approx(179.194, abs=0.01)
+    assert check_fingers_across_row(-179.656, -90.0, **REF) is False
+    with pytest.raises(ValueError, match='옆 큐브'):
+        check_fingers_across_row(-179.656, -90.0, strict=True, **REF)
+
+
+def test_suggested_place_rz_closes_across_the_row():
+    a, b = suggest_place_rz(-90.0, **REF)
+    assert sorted((a, b)) == [pytest.approx(-88.85), pytest.approx(91.15)]
+    assert check_fingers_across_row(a, -90.0, **REF) and check_fingers_across_row(b, -90.0, **REF)

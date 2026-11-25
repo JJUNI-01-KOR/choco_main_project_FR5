@@ -107,3 +107,36 @@ def plan_grasp(up_base_deg, open_up_down, open_left_right, place_rz_deg, face_de
 def closing_axis_deg(rz_deg, place_rz_deg, face_deg):
     """이 rz 에서 손가락이 닫히는 축의 base 각도 (0~180). 놓는 자세에서는 글자 위쪽 방향과 나란하다."""
     return (rz_deg + (face_deg - place_rz_deg)) % 180.0
+
+
+def finger_axis_deg(rz_deg, grip_axis_deg, ref_rz_deg, turn_sign=1.0):
+    """이 rz 에서 손가락이 닫히는 축의 base 각도 (0~180).
+
+    기준 자세(rz = ref_rz_deg)에서 손가락이 grip_axis_deg 방향으로 벌어진다는 실측값
+    (points.yaml GRIP_AXIS_DEG, GRIP_TURN_SIGN, 기준 = P_BOX2_DROP 의 rz)을 쓴다.
+    """
+    return (grip_axis_deg + turn_sign * (rz_deg - ref_rz_deg)) % 180.0
+
+
+def check_fingers_across_row(place_rz_deg, face_deg, grip_axis_deg, ref_rz_deg, turn_sign=1.0,
+                             tol_deg=5.0, strict=False):
+    """놓는 자세에서 손가락이 글자 위·아래 방향(= 줄과 직각)으로 닫히는지.
+
+    줄과 나란히 닫히면 손가락이 옆 큐브 사이로 들어가 부딪힌다. 이 검사가 plan_grasp 의 전제다
+    (rz 가 글자 위·아래 면을 잡는 방향이라는 가정).
+    """
+    axis = finger_axis_deg(place_rz_deg, grip_axis_deg, ref_rz_deg, turn_sign)
+    diff = abs(axis - face_deg % 180.0)
+    diff = min(diff, 180.0 - diff)
+    ok = diff <= tol_deg
+    if not ok and strict:
+        raise ValueError(f'놓는 자세(rz {place_rz_deg:.1f}°)에서 손가락이 {axis:.1f}° 축으로 닫힘 → 글자 위쪽 '
+                         f'{face_deg:.1f}° 와 {diff:.1f}° 어긋남. 줄과 나란히 닫혀 옆 큐브와 부딪힌다. '
+                         f'rz 를 {suggest_place_rz(face_deg, grip_axis_deg, ref_rz_deg, turn_sign)} 근처로 티칭')
+    return ok
+
+
+def suggest_place_rz(face_deg, grip_axis_deg, ref_rz_deg, turn_sign=1.0):
+    """손가락이 글자 위·아래 방향으로 닫히는 rz 두 개 (180° 차이, 같은 축)."""
+    base = ref_rz_deg + turn_sign * (face_deg - grip_axis_deg)
+    return tuple(round(r, 2) for r in (wrap180(base), wrap180(base + 180.0)))
