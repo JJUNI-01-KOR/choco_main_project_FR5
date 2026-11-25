@@ -20,11 +20,18 @@ mode1:
   P_SCAN_BOX1_2: {j: [91.709, -89.108, 83.279, -81.790, -89.170, 0.530]}
   P_SLOT1_1: {p: [-591.016, 61.710, -1.991, -0.791, -1.058, -179.656], user: 0}
   P_SLOT1_PICKUP: {p: [-591.017, 61.702, 260.872, -0.791, -1.057, -179.656], user: 0}   # 1번 자리 위 접근점
-  SLOT_PITCH: 70
-  SLOT_MAX: 3             # 판 1 자리 최대 3개 (11/23), GUI 글자 수도 3개로 제한
-  # TODO: SLOT_DIR (나열 방향, base 기준 단위 벡터)
+  # 판 1 배치 (11/25 변경): 자리를 고정하지 않고 큐브 간격만 같게 두고 단어마다 줄 가운데를 기준으로 계산한다.
+  #   i 번째(0부터) 글자 = 줄 가운데 + (i - (N-1)/2) x SLOT_PITCH, 숫자는 DIGIT_PLATE_XY 한 곳. (예: GREEN x = 6.3 11.5 16.7 21.9 27.1 cm)
+  # 판 좌표 [mm]: 원점 = 판 한 모서리, x = 긴 변 방향, y = 짧은 변 방향 (글자 줄이 숫자보다 y 가 큼). 좌표는 큐브 중심.
+  PLATE1_SIZE_MM: [334, 234]       # 33.4 x 23.4 cm (11/25 실물 확인)
+  SLOT_PITCH: 52                   # 큐브 중심 사이 [mm]. 큐브 25 mm
+  SLOT_MAX: 6                      # 글자 최대 6개 (ORANGE, YELLOW, PURPLE). 숫자 큐브는 따로
+  LETTER_ROW_PLATE_XY: [167, 161]  # 글자 줄 가운데 (판 x 16.7, y 16.1 cm)
+  DIGIT_PLATE_XY: [167, 73]        # 숫자 큐브 (판 x 16.7, y 7.3 cm)
+  P_PLATE1_ORIGIN: null            # 미티칭. 판 원점 모서리에 손가락 끝을 댄 직교좌표. base 좌표로 바꾸는 기준
+  P_PLATE1_XEND: null              # 미티칭. 같은 긴 변의 반대쪽 모서리. 원점과 이 점으로 SLOT_DIR(긴 변 방향)을 구한다
   # 글자 방향 (letter_pose.py). 각도는 base 에서 위에서 본 반시계 +, base +x 가 0°
-  LETTER_UP_DEG: null     # 미정(직접 정함). 판 1 에 놓은 뒤 글자 위쪽이 가리킬 base 각도. P_SLOT1_1 의 rz 와 90° 배수 차이여야 함
+  LETTER_UP_DEG: null     # 미정(직접 정함). 판 1 에 놓은 뒤 글자 위쪽이 가리킬 base 각도. PLACE_RZ(판 1 에 놓을 때 rz) 와 90° 배수 차이여야 함
   LETTER_CAM_YAW: null    # 미측정. 카메라 x 축 = TCP rz + 이 값. 큐브를 글자 위쪽 base 각도를 알고 놓고 찍어 calibrate_cam_yaw 로 구함
   P_SCAN_PLATE1: {j: [-19.794, -59.794, 63.779, -95.160, -90.253, -109.634]}
   # 밀기 (모드 2도 같은 값). 상자 바닥 z = Z_TRAY_PICK - 12 = -9.526 기준
