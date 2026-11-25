@@ -1,0 +1,220 @@
+# 권오민 파트: 공급 (설계서 3장, 9장). 상자 2 에서 주문한 색 큐브를 하나씩 집어 쌓기 함수에 넘긴다.
+#
+# 큐브 하나의 흐름 (스캔 → 1개 집기 → 쌓기 → 다시 스캔, 11/24):
+#   P_SCAN_BOX2_0 에서 촬영 → 로봇 좌표로 변환 → 잡을 수 있는 큐브 고르기
+#   → 80 mm 위로 접근 → Z_TRAY_PICK 으로 내려가 집기 → 파지 확인 (실패하면 다시 스캔, 최대 2회)
+#   → 큐브를 쥔 채 P_STACK2_PICKUP 으로 → 쌓기 함수(층 번호) 호출 (김찬중 파트가 놓고 올라온다)
+# 상자에서 더 찾지 못하면 끝내지 않고 모자란 개수를 돌려준다. 그만큼 김찬중 파트가 벨트에서 받는다.
+#
+# 이 파일은 ROS 를 모른다 (conv_arrange.py 와 같은 모양). 비전과 쌓기는 함수로 받는다.
+#   detect() -> 큐브 목록 또는 None : 지금 카메라에 보이는 큐브. 항목은 Cube.msg 와 같다
+#                                     (label, x, y, z, yaw 는 카메라 기준, grip_ok_0, grip_ok_90)
+#   stack(layer)                    : 쥐고 있는 큐브를 탑의 layer 층에 놓는다 (없으면 그 자리에서 놓지 않고 끝)
+#
+# 아직 없는 것: 밀기(막힌 큐브는 세기만 하고 집지 않는다, 김예은 파트), 접근 높이에서 다시 찍는 보정.
+import math
+import time
+from dataclasses import dataclass, field
+
+from . import cam_map
+from .robot_io import offset_pose
+
+OK = 'OK'
+GRIP_FAILED = 'GRIP_FAILED'     # 다시 스캔해 가며 재시도했지만 못 잡음
+NO_VISION = 'NO_VISION'         # 카메라에서 답이 없음
+
+SCAN_POINTS = ['P_SCAN_BOX2_0', 'P_SCAN_BOX2_1', 'P_SCAN_BOX2_2']
+SETTLE_S = 0.5                  # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
+
+
+# 로봇 좌표로 바꾼 큐브 하나. turns 는 잡을 수 있는 축마다 손목을 돌릴 각도 [deg] (작은 것부터).
+@dataclass
+class Target:
+    label: str
+    x: float
+    y: float
+    turns: list = field(default_factory=list)
+
+    @property
+    def graspable(self):
+        return bool(self.turns)
+
+
+@dataclass
+class Result:
+    status: str
+    placed: int = 0                 # 쌓기 함수에 넘긴 개수
+    shortage: int = 0               # 모자란 개수 (주문한 수 - 넘긴 수). 벨트에서 받을 개수다
+    found: int = 0                  # 처음 스캔에서 센 주문 색 큐브 수 (막힌 것 포함)
+    blocked: int = 0                # 마지막 스캔에서 막혀서 못 집은 주문 색 큐브 수
+    retries: int = 0
+    pick_history: list = field(default_factory=list)    # 집은 자리 (x, y). 회수 때 놓을 자리다
+    duration_s: float = 0.0
+
+    @property
+    def ok(self):
+        return self.status == OK
+
+
+# 각도를 -90 초과 90 이하로 접는다 (그리퍼는 180° 돌려도 같다).
+def wrap180(angle):
+    return (angle + 90.0) % 180.0 - 90.0
+
+
+# 카메라가 본 큐브를 로봇 좌표의 Target 으로 바꾼다.
+#   tcp_xy : 찍는 순간의 TCP (x, y)
+#   A, T   : 카메라 → 로봇 변환 (cam_map)
+#   grip_axis : 스캔 자세 방향에서 손가락이 벌어지는 방향 [deg, base 기준]
+#   turn_sign : 손목 rz 를 + 로 돌릴 때 base 기준 회전 방향 (1 또는 -1)
+def to_target(cube, tcp_xy, A, T, grip_axis, turn_sign):
+    x, y = cam_map.to_base((cube.x, cube.y), tcp_xy, A, T)
+    turns = []
+    for axis, ok in ((0.0, cube.grip_ok_0), (90.0, cube.grip_ok_90)):
+        if ok:
+            side = cam_map.angle_to_base(cube.yaw + axis, A)    # 이 축이 base 에서 향하는 방향
+            turns.append(turn_sign * wrap180(side - grip_axis))
+    return Target(cube.label, x, y, sorted(turns, key=abs))
+
+
+# 여러 스캔 자세에서 본 큐브를 합친다. 같은 색이고 dedup_mm 안이면 같은 큐브로 보고,
+# 잡을 수 있다고 본 쪽을 남긴다.
+def merge_targets(old, new, dedup_mm):
+    merged = list(old)
+    for t in new:
+        same = [i for i, o in enumerate(merged)
+                if o.label == t.label and math.hypot(o.x - t.x, o.y - t.y) <= dedup_mm]
+        if not same:
+            merged.append(t)
+        elif t.graspable and not merged[same[0]].graspable:
+            merged[same[0]] = t
+    return merged
+
+
+# 주문 색 큐브 중 집을 것을 고른다. 잡을 수 있는 것 중 다른 큐브에서 가장 먼 것 (옆 큐브를 덜 건드린다).
+# 잡을 수 있는 것이 없으면 None.
+def choose(targets, color):
+    best, best_gap = None, -1.0
+    for t in targets:
+        if t.label != color or not t.graspable:
+            continue
+        gap = min((math.hypot(o.x - t.x, o.y - t.y) for o in targets if o is not t), default=1e9)
+        if gap > best_gap:
+            best, best_gap = t, gap
+    return best
+
+
+class Supply:
+    def __init__(self, robot, points, detect, stack=None, log=print):
+        self.robot = robot
+        self.pts = points
+        self.detect = detect
+        self.stack = stack
+        self.log = log
+
+    # 한 스캔 자세에서 찍어 Target 목록을 만든다. 카메라에서 답이 없으면 None.
+    def scan(self, point='P_SCAN_BOX2_0'):
+        self.robot.move_point(point)
+        time.sleep(0 if self.robot.dry_run else SETTLE_S)
+        tcp = self.robot.tcp_pose()
+        cubes = self.detect()
+        if cubes is None:
+            return None
+        A, T = self.pts['BOX2_CAM_A'], self.pts['BOX2_CAM_T']
+        axis = float(self.pts['GRIP_AXIS_DEG'])
+        sign = float(self.pts['GRIP_TURN_SIGN'])
+        return [to_target(c, tcp[:2], A, T, axis, sign) for c in cubes]
+
+    # 주문 색 큐브를 찾는다. 첫 자세에서 잡을 수 있는 것이 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN 회).
+    # 반환: (Target 목록, 다시 본 횟수). 카메라에서 답이 없으면 (None, 횟수).
+    def find(self, color):
+        targets = self.scan(SCAN_POINTS[0])
+        if targets is None:
+            return None, 0
+        rescans = 0
+        dedup = float(self.pts.get('DEDUP_DIST', 15.0))
+        for point in SCAN_POINTS[1:1 + int(self.pts.get('MAX_RESCAN', 2))]:
+            if choose(targets, color) is not None:
+                break
+            more = self.scan(point)
+            rescans += 1
+            if more is not None:
+                targets = merge_targets(targets, more, dedup)
+        return targets, rescans
+
+    # 주문을 채운다. colors: 탑에 쌓을 색 목록 (같은 색을 층 수만큼, 예: ['yellow', 'yellow']).
+    # first_layer: 첫 큐브를 놓을 층 (탑이 비어 있으면 1).
+    # 큐브를 더 찾지 못하면 거기서 멈추고 모자란 개수를 돌려준다 (오류가 아니다).
+    def supply(self, colors, first_layer=1):
+        t0 = time.monotonic()
+        result = Result(status=OK, shortage=len(colors))
+        for n, color in enumerate(colors):
+            if not self._supply_one(color, first_layer + n, result, first=(n == 0), total=len(colors)):
+                break
+            result.placed += 1
+            result.shortage = len(colors) - result.placed
+        if result.status == OK and result.shortage:
+            self.log(f'[상자 2] {result.shortage}개 모자람 → 벨트에서 받을 개수')
+        result.duration_s = time.monotonic() - t0
+        return result
+
+    # 큐브 하나를 찾아 집어서 넘긴다. 반환: 넘겼는지. 오류면 result.status 를 바꾼다.
+    def _supply_one(self, color, layer, result, first, total):
+        max_retry = int(self.pts.get('MAX_GRIP_RETRY', 2))
+        for attempt in range(max_retry + 1):
+            targets, _ = self.find(color)
+            if targets is None:
+                self.log('카메라에서 답이 없음')
+                result.status = NO_VISION
+                return False
+            mine = [t for t in targets if t.label == color]
+            if first and attempt == 0:      # M2_COUNT: 처음 한 번, 막힌 것까지 센다
+                result.found = len(mine)
+                self.log(f'[상자 2] {color} 큐브 {len(mine)}개 (주문 {total}개)')
+            result.blocked = sum(1 for t in mine if not t.graspable)
+            target = choose(targets, color)
+            if target is None:
+                if mine:
+                    self.log(f'[상자 2] {color} {len(mine)}개가 막혀 있어 집지 못함 (밀기 필요)')
+                return False
+            if self._pick(target):
+                result.pick_history.append((target.x, target.y))
+                self._hand_over(layer)
+                return True
+            result.retries += 1
+            self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1}) → 다시 스캔')
+        result.status = GRIP_FAILED
+        return False
+
+    # 집을 자세. 방향은 상자 2 에서 티칭한 P_BOX2_DROP 의 것을 쓰고 손목만 turn 만큼 돌린다.
+    def pick_pose(self, target, turn):
+        pose = self.pts.pose('P_BOX2_DROP')
+        pose[0], pose[1], pose[2] = target.x, target.y, float(self.pts['Z_TRAY_PICK'])
+        pose[5] = (pose[5] + turn + 180.0) % 360.0 - 180.0      # rz 는 -180~180 안으로
+        return pose
+
+    # 큐브 하나를 집어 접근 높이까지 올린다. 반환: 잡았는지.
+    def _pick(self, target):
+        turn = target.turns[0]
+        pick = self.pick_pose(target, turn)
+        above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
+        self.log(f'{target.label} 집기: ({target.x:.1f}, {target.y:.1f}), 손목 {turn:+.1f}°')
+        self.robot.open()
+        self.robot.movel(above, what='상자 2 집을 자리 위')
+        self.robot.movel(pick, vel=self.robot.vel_pick, what='상자 2 집기')
+        self.robot.close_grip()
+        self.robot.movel(above, vel=self.robot.vel_pick, what='상자 2 집을 자리 위 (들기)')
+        if self.robot.grip_ok():
+            return True
+        self.robot.open()
+        return False
+
+    # 큐브를 쥔 채 상자 밖 높이로 올라가 P_STACK2_PICKUP 으로 간 뒤 쌓기 함수를 부른다 (설계서 9.2).
+    def _hand_over(self, layer):
+        here = self.robot.tcp_pose()
+        carry_z = float(self.pts['Z_TRAY_PICK']) + float(self.pts.get('CARRY_OFFSET', 150.0))
+        if any(here):                       # dry_run 처음에는 현재 자세가 비어 있다
+            here[2] = carry_z
+            self.robot.movel(here, what='상자 2 위로')
+        self.robot.movel(self.pts.pose('P_STACK2_PICKUP'), what='P_STACK2_PICKUP (큐브 쥔 채)')
+        if self.stack is not None:
+            self.stack(layer)
