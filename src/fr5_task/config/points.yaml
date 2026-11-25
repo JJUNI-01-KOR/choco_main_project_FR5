@@ -42,9 +42,17 @@ mode1:
   DIGIT_PLATE_XY: [167, 73]        # 숫자 큐브 (판 x 16.7, y 7.3 cm)
   P_PLATE1_ORIGIN: null            # 미티칭. 판 원점 모서리에 손가락 끝을 댄 직교좌표. base 좌표로 바꾸는 기준
   P_PLATE1_XEND: null              # 미티칭. 같은 긴 변(원점과 같은 -Y 쪽 변)의 반대쪽 끝 모서리 = base -X 쪽. 원점과 이 점으로 SLOT_DIR(긴 변 방향)을 구한다
+  P_REORIENT: null                 # 미티칭. 좌·우 면으로 집은 큐브를 잠깐 내려놓는 빈 자리(주변 5 cm 비움). 놓는 자세(PLACE_RZ_DEG)와 같은 방향으로 티칭
   # 글자 방향 (letter_pose.py). 각도는 base 에서 위에서 본 반시계 +, base +x 가 0°
   LETTER_UP_DEG: -90      # 11/25 결정. 글자 위쪽이 base -Y 를 향함 (사람이 +Y 쪽에서 -Y 를 보고 읽음). PLACE_RZ(판 1 에 놓을 때 rz) 와 90° 배수 차이여야 함
   LETTER_CAM_YAW: null    # 미측정. 카메라 x 축 = TCP rz + 이 값. 큐브를 글자 위쪽 base 각도를 알고 놓고 찍어 calibrate_cam_yaw 로 구함
+  # 상자 1 스캔 자세(P_SCAN_BOX1_0)의 카메라 → 로봇 변환 (tools/calib/set_box1_cam.py 로 11/25 실측, 큐브 4개 남은 오차 0.73 mm)
+  # [X, Y] = 찍을 때 TCP [X, Y] + BOX1_CAM_A · 카메라 [x, y] + BOX1_CAM_T  (mm). 상자 2 의 값을 쓰면 안 된다(스캔 자세가 다름)
+  BOX1_CAM_A: [[-1.0101, -0.0141], [-0.0092, 0.9994]]   # 11/25 실측
+  BOX1_CAM_T: [48.97, -47.98]   # 11/25 실측
+  # 판 1 에 놓는 자세의 손목 rz. 손가락이 글자 위·아래(줄과 직각)로 닫혀야 한다.
+  # P_SLOT1_1 의 rz(-179.656)는 줄과 나란히 닫혀 쓰면 안 된다 (letter_pose.suggest_place_rz). 판 티칭도 이 rz 로 한다
+  PLACE_RZ_DEG: -88.85
   P_SCAN_PLATE1: {j: [-19.794, -59.794, 63.779, -95.160, -90.253, -109.634]}
   # 밀기 (모드 2도 같은 값). 상자 바닥 z = Z_TRAY_PICK - 12 = -9.526 기준
   PUSH_Z: 7.5             # 바닥 위 17mm
