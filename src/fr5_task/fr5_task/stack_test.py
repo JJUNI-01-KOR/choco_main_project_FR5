@@ -33,6 +33,7 @@ class StackTest(Node):
     def __init__(self):
         super().__init__('stack_test')
         self.declare_parameter('layers', 1)
+        self.declare_parameter('color', '')     # 주문 색. 주면 그 색만 쌓고 나머지는 상자 2 로
         self.declare_parameter('use_camera', False)   # true 면 벨트 끝에서 D435 로 위치 보정
         self.declare_parameter('dry_run', False)
         self.declare_parameter('fake_conveyor', False)
@@ -133,38 +134,52 @@ def run(node):
     node.robot = robot
     robot.connect()
 
+    corrector = make_corrector(node, pts, log)
+    want = (node.get_parameter('color').value or '').strip().lower()
+    if want and corrector is None:
+        raise RuntimeError('color 를 주려면 use_camera:=true 가 필요하다 (색은 카메라로 본다)')
     arrange = ConvArrange(robot, pts, wait_arrived=node.wait_arrived,
                           stop_conveyor=lambda: node.conveyor('X'),
-                          correct_pick=make_corrector(node, pts, log), log=log)
-
-    # 벨트 위 이동 거리: 놓는 점과 끝단 집는 점의 x 차이
-    travel_mm = abs(pts.pose('P_CONV_PLACE')[0] - pts.pose('P_CONV_END_PICK')[0])
+                          correct_pick=corrector,
+                          read_color=(lambda: corrector.last_color) if corrector is not None else None,
+                          log=log)
 
     if node.get_parameter('home_first').value:
         robot.move_point('P_HOME')
 
-    for layer in range(1, layers + 1):
-        input(f'\n[{layer}/{layers}층] 큐브를 벨트 시작 위치에 올리고 Enter (그만하려면 Ctrl+C) ')
+    stacked = 0
+    tries = 0
+    max_tries = layers + int(pts.get('CONV_MAX_OTHER', 6))    # 다른 색을 이만큼까지 걸러낸다
+    if want:
+        input(f'\n주문: {want} {layers}개. 벨트에 큐브를 7 cm 이상 띄워 올리고 Enter (그만하려면 Ctrl+C) ')
+    while stacked < layers and tries < max_tries:
+        tries += 1
+        layer = stacked + 1
+        if not want:
+            input(f'\n[{layer}/{layers}층] 큐브를 벨트 시작 위치에 올리고 Enter (그만하려면 Ctrl+C) ')
         node.arrived.clear()
         node.t_start = time.monotonic()
         node.conveyor('S')
         if fake:
             threading.Timer(1.0, lambda: node.on_sensor(Bool(data=True))).start()
 
-        result = arrange.pick_and_stack(layer, end_at_box=False)
+        result = arrange.pick_and_stack(layer, end_at_box=False, want=want or None)
         write_log(layer, result)
 
-        if result.ok:
-            belt_s = node.t_arrive - node.t_start
-            speed = travel_mm / belt_s if belt_s > 0 else 0
-            log(f'{layer}층 완료: {result.duration_s:.1f}초, 재시도 {result.retries}회')
-            log(f'  벨트: 가동부터 도착까지 {belt_s:.2f}초. 큐브를 P_CONV_PLACE 위치에 올렸다면 '
-                f'{travel_mm:.0f} mm / {belt_s:.2f} s = {speed:.0f} mm/s')
+        if result.status == 'OTHER':
+            log(f'주문 색이 아님 ({result.color or "판정 못 함"}) → 상자 2 에 넣음. 다음 큐브를 부른다')
+        elif result.ok:
+            stacked += 1
+            log(f'{layer}층 완료: {result.color or "색 안 봄"}, {result.duration_s:.1f}초, 재시도 {result.retries}회, '
+                f'벨트 도착까지 {node.t_arrive - node.t_start:.2f}초')
         else:
             log(f'{layer}층 실패: {result.status} (재시도 {result.retries}회)')
             break
+    if want:
+        log(f'주문 {want} {layers}개 중 {stacked}개 쌓음 (큐브 {tries}개 처리)')
 
-    robot.move_point('P_STACK2_PICKUP')
+    # 어디서 끝났든 판 2 위로는 관절 이동으로 간다 (벨트 끝에서 직선으로 가면 관절 한계에 걸린다)
+    robot.move_point('P_STACK2_VIA' if pts.get('P_STACK2_VIA') is not None else 'P_STACK2_PICKUP')
     log('시험 끝. 탑은 그대로 둠 (회수는 권오민 파트)')
 
 

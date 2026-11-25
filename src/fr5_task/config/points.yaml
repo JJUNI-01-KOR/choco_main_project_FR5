@@ -62,7 +62,7 @@ gripper:                    # DH PGEA-100-40-O
   GAP_MIN: 18.0             # 잡기 판정 최소 틈
 
 conveyor:
-  ARRIVE_TIMEOUT: 8.0       # 실측 4.4초 (11/23, 약 51 mm/s) x 1.5 + 1초
+  ARRIVE_TIMEOUT: 12.0      # 벨트 맨 뒤에 올린 큐브가 7.6초 걸림 (11/25), 여유 포함
   MAX_GRIP_RETRY: 2
   GRIP_OPEN_CONV_PCT: 95    # 벨트 끝에서 집을 때 벌림 (41.8 mm, 여유 한쪽 8.4 mm)
   CONV_END_TARGET_PX: [459.5, 232.5]   # 11/24 재측정
