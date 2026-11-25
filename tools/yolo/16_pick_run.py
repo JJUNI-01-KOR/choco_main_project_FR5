@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""
+16_pick_run.py : 상자 1 에서 글자 큐브 하나를 집어 본다 (김예은). 설계서 1장, fr5_task/letter_pick.py
+
+흐름: P_SCAN_BOX1_0 으로 이동 → D435 로 촬영(여러 장 합침) → 글자·방향·잡기 판정 → 필요한 글자 중 집을 큐브 선택
+      → (좌·우 면만 열렸으면 재잡기) → 집어서 들어 올림 → (--put-back 이면) 제자리에 내려놓음
+
+  --step : 로봇이 움직이거나 그리퍼를 쓸 때마다 Enter 로 확인을 받는다 (q 를 치면 그 자리에서 중단). 첫 실물 시험에 쓴다.
+  --dry  : 로봇은 움직이지 않고 어디로 어떻게 움직일지 로그로만 보여 준다. 카메라는 진짜로 쓴다.
+           로봇이 지금 P_SCAN_BOX1_0 에 서 있어야 한다 (웹 화면에서 먼저 이동). 현재 TCP 를 읽기만 해서
+           그 자리에서 찍은 것으로 계산하므로, 로그의 집기 좌표 (x, y) 는 실제 base 좌표다.
+           확인법: 웹 화면에서 TCP 를 그 (x, y) 로 옮겨 손가락 끝이 큐브 중심에 오는지 보면 된다.
+           BOX1_CAM_A/T 가 비어 있으면 가짜 변환으로 흐름만 본다 (위치는 틀림).
+  실물   : BOX1_CAM_A/T 가 있어야 한다 (tools/calib/set_box1_cam.py). 처음에는 --vel 10, --put-back 으로.
+
+준비 (실물):
+  cd ~/choco_ws && source install/setup.bash
+  export PYTHONPATH=$PYTHONPATH:$HOME/fairino_course
+  비상 정지 버튼을 손 닿는 곳에. 상자 1 안은 비어 있고 큐브가 겹치지 않는지, 로봇 경로에 사람이 없는지 확인.
+
+사용법:
+  python 16_pick_run.py --model best.pt --orient orient.pt --need 2 --dry
+  python 16_pick_run.py --model best.pt --orient orient.pt --need 2 --put-back --vel 10
+  --need "E,L,2"  : 필요한 글자 (쉼표). 같은 글자를 여러 번 쓰려면 E,E
+"""
+import argparse
+import math
+import os
+import sys
+import time
+from collections import Counter
+
+import cv2
+
+from ultralytics import YOLO
+
+import orient_common  # noqa: F401  (src/fr5_vision 을 import 경로에 올린다)
+WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(WS, 'src', 'fr5_task'))
+from fr5_task.letter_pick import CalibrationMissing, LetterPick       # noqa: E402
+from fr5_task.letter_select import BLOCKED, DIRECT, open_faces         # noqa: E402
+from fr5_task.points import Points                                    # noqa: E402
+from fr5_task.robot_io import DEFAULT_IP, EStop, RobotIO              # noqa: E402
+from fr5_vision.letter_orient import load_model                       # noqa: E402
+from fr5_vision.d435 import D435                                      # noqa: E402
+from fr5_vision.letter_scan import scan_letters                       # noqa: E402
+from fr5_vision.smooth import DepthMedian, FaceTracker                # noqa: E402
+
+SRC_YAML = os.path.join(WS, 'src', 'fr5_task', 'config', 'points.yaml')
+FRAMES = 7
+FAKE_A, FAKE_T = [[-1.0, 0.0], [0.0, 1.0]], [0.0, 0.0]
+
+
+KIND_COLOR = {DIRECT: (0, 200, 0), 'REGRASP': (0, 165, 255), BLOCKED: (0, 0, 255)}
+
+
+def draw_scan(bgr, seen, fx, needed, target=None):
+    """스캔 결과를 사진 위에 그린다. 초록 = 바로 집기, 주황 = 재잡기, 빨강 = 막힘, 회색 = 필요 없는 글자, 노랑 = 지금 집을 큐브."""
+    vis = bgr.copy()
+    for s in seen:
+        ud, lr = open_faces(s.up, s.yaw, s.ok0, s.ok90)
+        kind = DIRECT if ud else ('REGRASP' if lr else BLOCKED)
+        wanted = needed.get(s.label, 0) > 0
+        color = KIND_COLOR[kind] if wanted else (150, 150, 150)
+        side = 25.0 * fx / max(s.z, 1.0)                    # 큐브 한 변 [px]
+        cx, cy = int(s.px[0]), int(s.px[1])
+        box = cv2.boxPoints(((s.px[0], s.px[1]), (side, side), s.yaw)).astype(int)
+        cv2.polylines(vis, [box], True, color, 3 if wanted else 1)
+        tip = (int(cx + 0.9 * side * math.cos(math.radians(s.up))), int(cy + 0.9 * side * math.sin(math.radians(s.up))))
+        cv2.arrowedLine(vis, (cx, cy), tip, color, 2, tipLength=0.35)
+        cv2.putText(vis, s.label, (cx - 8, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 3)
+        cv2.putText(vis, s.label, (cx - 8, cy + 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 1)
+    if target is not None:
+        s = target.ref['seen']
+        side = 25.0 * fx / max(s.z, 1.0)
+        box = cv2.boxPoints(((s.px[0], s.px[1]), (side + 8, side + 8), s.yaw)).astype(int)
+        cv2.polylines(vis, [box], True, (0, 255, 255), 6)
+        cv2.putText(vis, 'PICK', (int(s.px[0]) - 22, int(s.px[1]) - int(side)), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
+                    (0, 255, 255), 3)
+    return vis
+
+
+def show(vis, title='pick run (green=direct orange=regrasp red=blocked yellow=PICK)'):
+    cv2.imshow(title, vis)
+    cv2.waitKey(1)
+
+
+def add_step_confirm(robot, ask=input):
+    """로봇이 움직이거나 그리퍼를 쓰기 전에 사람의 확인을 받는다. q 를 치면 EStop 으로 중단한다."""
+    def wrap(name, describe):
+        method = getattr(robot, name)
+
+        def stepped(*args, **kw):
+            text = describe(args, kw)
+            if ask(f'\n  다음 동작: {text}  → Enter 실행, q 중단 ').strip().lower() == 'q':
+                raise EStop('사용자가 중단했다')
+            return method(*args, **kw)
+        setattr(robot, name, stepped)
+
+    pose = lambda a: '[' + ', '.join(f'{v:.1f}' for v in a[0]) + ']'              # noqa: E731
+    wrap('movel', lambda a, k: f"직선 이동 {k.get('what', '')} P{pose(a)}")
+    wrap('movej', lambda a, k: f"관절 이동 {k.get('what', '')} J{pose(a)}")
+    wrap('gripper', lambda a, k: f"그리퍼 {a[0]}% ({k.get('what', '')})")
+
+
+def read_robot(ip):
+    """실제 로봇의 (TCP, 관절)을 읽기만 한다 (연결·활성화·모드 변경 없음). 못 읽으면 (None, None)."""
+    try:
+        from fairino import Robot
+        r = Robot.RPC(ip)
+        time.sleep(0.5)
+        tcp, joints = r.GetActualTCPPose(), r.GetActualJointPosDegree()
+        r.CloseRPC()
+        ok = isinstance(tcp, tuple) and tcp[0] == 0
+        return (list(tcp[1]) if ok else None), (list(joints[1]) if isinstance(joints, tuple) and joints[0] == 0 else None)
+    except Exception as e:
+        print('  로봇을 읽지 못함:', e)
+        return None, None
+
+
+def main():
+    ap = argparse.ArgumentParser(description='상자 1 에서 글자 큐브 집기 시험')
+    ap.add_argument('--model', required=True)
+    ap.add_argument('--orient', required=True)
+    ap.add_argument('--need', required=True, help='필요한 글자(쉼표). 예: 2 또는 E,L,2')
+    ap.add_argument('--dry', action='store_true', help='로봇은 움직이지 않는다')
+    ap.add_argument('--step', action='store_true', help='동작마다 Enter 로 확인 (첫 실물 시험용)')
+    ap.add_argument('--put-back', action='store_true', help='집어서 들었다가 제자리에 내려놓는다')
+    ap.add_argument('--vel', type=float, default=10.0, help='이동 속도 [%%] (기본 10)')
+    ap.add_argument('--conf', type=float, default=0.4)
+    ap.add_argument('--ip', default=DEFAULT_IP)
+    a = ap.parse_args()
+
+    pts = Points(SRC_YAML)
+    if pts.get('BOX1_CAM_A') is None:
+        if not a.dry:
+            sys.exit('BOX1_CAM_A/T 가 비어 있다. 먼저 tools/calib/set_box1_cam.py 로 잰다 (--dry 로는 흐름만 볼 수 있다)')
+        print('!! BOX1_CAM_A/T 가 비어 있어 가짜 변환을 쓴다. 로봇 좌표는 틀리고 움직임의 순서와 손목 각도만 본다')
+        pts._flat['BOX1_CAM_A'], pts._flat['BOX1_CAM_T'] = FAKE_A, FAKE_T
+    needed = Counter(x.strip().upper() for x in a.need.split(',') if x.strip())
+
+    yolo, net = YOLO(a.model), load_model(os.path.expanduser(a.orient))
+    cam = D435()
+    med, tracker = DepthMedian(5), FaceTracker()
+
+    shown = {}
+    out_dir = os.path.join(WS, 'records', 'pick_run')
+    os.makedirs(out_dir, exist_ok=True)
+
+    def on_target(target, plan):
+        vis = draw_scan(shown['bgr'], shown['seen'], cam.K[0][0], needed, target)
+        cv2.imwrite(os.path.join(out_dir, time.strftime('%m%d_%H%M%S_pick.png')), vis)
+        show(vis)
+
+    def detect():
+        """멈춘 뒤 여러 장을 찍어 depth 를 합치고 한 번 판정한다."""
+        time.sleep(0.3)
+        for _ in range(10):                         # 버퍼에 남은 옛 프레임(로봇이 움직이던 때)을 버린다
+            cam.grab()
+        bgr, depth = None, None
+        for _ in range(FRAMES):
+            bgr, d = cam.grab()
+            depth = med.push(d)
+        try:
+            seen = scan_letters(bgr, depth, cam.K, yolo, net, tracker, conf=a.conf)
+            shown['bgr'], shown['seen'] = bgr, seen
+            show(draw_scan(bgr, seen, cam.K[0][0], needed))
+            return seen
+        except ValueError as e:                     # 바닥을 맞출 depth 가 부족함 등 (카메라가 엉뚱한 곳을 봄)
+            print('카메라 판정 실패:', e)
+            return None
+
+    robot = RobotIO(pts, dry_run=a.dry, log=print)
+    if a.dry:
+        # 움직이지 않으니 TCP 는 가짜(0)다. 로봇이 지금 스캔 자세에 서 있다고 보고 실제 TCP 를 읽어 쓴다
+        tcp, joints = read_robot(a.ip)
+        if tcp is None:
+            print('!! 실제 TCP 를 못 읽어 (0, 0) 으로 계산한다. 집기 좌표의 절대값은 틀리고 순서와 손목 각도만 본다')
+        else:
+            if joints is not None:
+                off = max(abs(x - y) for x, y in zip(joints, pts.joints('P_SCAN_BOX1_0')))
+                if off > 1.5:
+                    cam.stop()
+                    sys.exit(f'로봇이 P_SCAN_BOX1_0 에서 {off:.1f}° 떨어져 있다. 카메라가 상자 1 을 보고 있지 않아 '
+                             '결과가 의미 없다. 웹 화면에서 P_SCAN_BOX1_0 으로 이동한 뒤 다시 실행한다')
+            print(f'스캔 자세로 보고 계산한다: 현재 TCP ({tcp[0]:.1f}, {tcp[1]:.1f}), rz {tcp[5]:.1f}')
+            robot.tcp_pose = lambda: list(tcp)
+    if a.step:
+        add_step_confirm(robot)
+    robot.vel_move = a.vel
+    robot.vel_pick = min(a.vel, float(pts.get('vel_pick', 10)))
+    pick = LetterPick(robot, pts, detect, on_target=on_target)
+    try:
+        if not a.dry:
+            input(f'\n로봇이 움직인다 (속도 {a.vel:.0f}%). 비상 정지 버튼을 손 닿는 곳에 두고 Enter (그만두려면 Ctrl+C) ')
+        robot.connect()
+        res = (pick.pick_and_put_back if a.put_back else pick.pick)(needed)
+        print('\n결과:', res)
+        if res.ok and not a.put_back and not a.dry:
+            print('큐브를 쥔 채 서 있다. 내려놓으려면 로봇을 직접 조작하거나 --put-back 으로 다시 실행')
+    except CalibrationMissing as e:
+        sys.exit(str(e))
+    finally:
+        cv2.destroyAllWindows()
+        cam.stop()
+        robot.close()
+
+
+if __name__ == '__main__':
+    main()
