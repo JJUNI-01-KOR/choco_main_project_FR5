@@ -1,0 +1,528 @@
+# FR5 관제 GUI (권오민). 주문 입력, 진행 상태, 3D 로봇 화면, 알림, 비상 정지.
+#
+#   ros2 run fr5_gui gui_node
+#   ros2 run fr5_gui fake_task        # 로봇 없이 화면을 시험할 때 같이 띄운다
+#
+# 화면: 왼쪽 어두운 패널(주문, 진행 상태, 비상 정지) + 가운데 3D 로봇 화면 + 아래 알림 기록 표.
+# 비상 정지: 누르면 /emergency_stop 에 true 를 보내고 버튼이 "해제" 로 바뀐다. "해제" 를 눌러 false 를 보내기 전에는
+#           새 주문을 보낼 수 없다. false 를 받아 정지를 푸는 쪽(task_manager)은 팀과 맞춰야 한다.
+# 구조: ROS2 노드는 별도 스레드(RosWorker)에서 돌고, 콜백은 시그널만 보내거나 최신 값만 적어 둔다.
+#       화면(MainWindow)은 GUI 스레드에서만 위젯을 고친다.
+# 토픽: /task/command (보냄), /emergency_stop (보냄), /task/status (받음), /joint_states (받음).
+#       /joint_states 는 설계서 4.2 에 아직 없다. 로봇 화면용으로 팀과 정해야 한다 (이름 j1~j6, 단위 rad).
+import math
+import sys
+import time
+
+import rclpy
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor
+from PyQt5.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QFrame, QGridLayout,
+                             QHBoxLayout, QHeaderView, QLabel, QMainWindow, QProgressBar,
+                             QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout,
+                             QWidget)
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+from sensor_msgs.msg import JointState
+from std_msgs.msg import Bool
+
+from fr5_interfaces.msg import TaskCommand, TaskStatus
+
+# 색 이름과 버튼 색 (배경, 글자)
+COLORS = {
+    'red': ('#d93025', 'white'), 'orange': ('#f57c00', 'white'), 'yellow': ('#fbc02d', 'black'),
+    'green': ('#2e7d32', 'white'), 'blue': ('#1565c0', 'white'), 'purple': ('#7b3fb5', 'white'),
+}
+MAX_LAYERS = 3
+MODE_BOTH = getattr(TaskCommand, 'MODE_BOTH', 3)    # 통합 주문. msg 에 추가되기 전에는 3 을 쓴다
+STATUS_TIMEOUT = 2.0        # 이 시간 [초] 동안 /task/status 가 없으면 연결 끊김으로 본다
+READY_STATES = ('IDLE',)    # 새 주문을 받을 수 있는 상태
+LOG_MAX = 500               # 알림 기록 줄 수 상한
+VIEW_PERIOD_MS = 40         # 로봇 화면을 고치는 주기 (초당 25회)
+
+# 상태 이름(설계서 8.3) → 화면에 보일 말
+STATE_TEXT = {
+    'IDLE': '대기', 'HOME': '홈으로 이동', 'ERROR': '오류', 'ESTOP': '비상 정지', 'RECOVER': '복구 중',
+    'M1_SCAN': '글자 큐브 찾는 중', 'M1_PUSH': '글자 큐브 밀기', 'M1_PICK': '글자 큐브 집기',
+    'M1_PLACE': '글자 놓기', 'M1_VERIFY': '글자 검증', 'M1_FIX': '글자 고치기',
+    'M1_RETURN': '글자 회수',
+    'M2_COUNT': '색 큐브 세는 중', 'M2_SCAN': '색 큐브 찾는 중', 'M2_PUSH': '색 큐브 밀기',
+    'M2_PICK': '색 큐브 집기', 'M2_WAIT_END': '벨트에서 기다리는 중', 'M2_PICK_END': '벨트 끝 집기',
+    'M2_STACK': '탑 쌓기', 'M2_VERIFY': '탑 검증', 'M2_RETURN': '탑 회수',
+}
+# 알림 구분 → 글자 색
+KIND_COLOR = {'정보': '#b8bcc4', '상태': '#b8bcc4', '주문': '#6cb6ff', '경고': '#ffc857', '정지': '#ff6b6b'}
+
+STYLE = """
+QWidget { background: #2b2d31; color: #e4e6ea; font-size: 15px; }
+QFrame#header { background: #1b1c1f; }
+QLabel#appTitle { background: transparent; font-size: 17px; font-weight: bold; }
+QLabel#panelTitle { background: #3a3d43; font-weight: bold; padding: 8px; }
+QLabel#section { color: #9aa0aa; font-size: 13px; font-weight: bold; padding-top: 10px;
+                 border-bottom: 1px solid #474a51; padding-bottom: 4px; }
+QLabel#field { background: #3a3d43; padding: 6px 10px; border-radius: 3px; }
+QLabel#viewTitle { background: #1b1c1f; color: #c9cdd4; padding: 7px 12px; font-weight: bold; }
+QPushButton { background: #3a3d43; border: 1px solid #50545c; border-radius: 4px; padding: 8px; }
+QPushButton:hover { background: #454950; }
+QPushButton:disabled { color: #6f747d; background: #33353a; border-color: #3f4248; }
+QPushButton#layer:checked { background: #2f6fbe; border-color: #6cb6ff; font-weight: bold; }
+QPushButton#start { font-size: 18px; font-weight: bold; }
+QPushButton#start:enabled { background: #2f6fbe; border-color: #6cb6ff; }
+QPushButton#estop { background: #c62828; color: white; font-size: 26px; font-weight: bold;
+                    border: 2px solid #ff8a80; border-radius: 6px; }
+QPushButton#estop:pressed { background: #8e0000; }
+QPushButton#estop[stopped="true"] { background: #e08a00; border-color: #ffd180; }
+QPushButton#estop[stopped="true"]:pressed { background: #a86500; }
+QPushButton#small { padding: 3px 10px; font-size: 13px; background: #2b2d31; }
+QProgressBar { background: #3a3d43; border: none; border-radius: 3px; text-align: center; color: white; }
+QProgressBar::chunk { background: #2f6fbe; border-radius: 3px; }
+QTableWidget { background: #1f2023; gridline-color: #34363b; border: none; font-size: 14px; }
+QHeaderView::section { background: #3a3d43; color: #c9cdd4; border: none; padding: 5px; font-weight: bold; }
+QSplitter::handle { background: #1b1c1f; }
+QStatusBar { background: #1b1c1f; color: #9aa0aa; font-size: 13px; }
+"""
+
+
+# 주문(색, 층 수) → (글자열, 탑 색 목록). 예: ('yellow', 2) → ('YELLOW2', ['yellow', 'yellow'])
+# 팀의 order.py 가 올라오면 그것을 불러 쓰도록 바꾼다 (설계서 9.1).
+def make_order(color, layers):
+    if color not in COLORS:
+        raise ValueError(f'모르는 색: {color}')
+    if not 1 <= layers <= MAX_LAYERS:
+        raise ValueError(f'층 수는 1~{MAX_LAYERS}: {layers}')
+    return color.upper() + str(layers), [color] * layers
+
+
+# ROS2 노드를 별도 스레드에서 돌린다. 콜백은 위젯을 건드리지 않는다.
+# 상태는 시그널로 보내고, 자주 오는 관절 각도는 최신 값만 적어 두면 화면이 타이머로 가져간다.
+class RosWorker(QThread):
+    status = pyqtSignal(str, int, int, str)     # state, done, total, warning
+
+    def __init__(self):
+        super().__init__()
+        self.node = Node('gui_node')
+        self.joints = None                      # 최신 관절 각도 [deg] 6개 (받기 전에는 None)
+        self.joints_time = 0.0
+        reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
+        self._cmd_pub = self.node.create_publisher(TaskCommand, '/task/command', reliable)
+        self._estop_pub = self.node.create_publisher(Bool, '/emergency_stop', reliable)
+        self.node.create_subscription(TaskStatus, '/task/status', self._on_status, 10)
+        self.node.create_subscription(JointState, '/joint_states', self._on_joints, 10)
+        self._executor = SingleThreadedExecutor()
+        self._executor.add_node(self.node)
+
+    def _on_status(self, msg):
+        self.status.emit(msg.state, msg.done, msg.total, msg.warning)
+
+    def _on_joints(self, msg):
+        if len(msg.position) >= 6:
+            self.joints = tuple(math.degrees(p) for p in msg.position[:6])
+            self.joints_time = time.monotonic()
+
+    def run(self):
+        self._executor.spin()
+
+    # 주문을 보낸다. 보낸 글자열을 돌려준다.
+    def send_order(self, color, layers):
+        letters, stack_colors = make_order(color, layers)
+        msg = TaskCommand()
+        msg.mode = MODE_BOTH
+        msg.letters = letters
+        msg.stack_colors = stack_colors
+        self._cmd_pub.publish(msg)
+        return letters
+
+    # 비상 정지를 보낸다. on=False 면 해제.
+    def send_estop(self, on=True):
+        self._estop_pub.publish(Bool(data=on))
+
+    # 창을 닫을 때 부른다. 순서: 스핀 중지 → 스레드 종료 대기 → 노드 정리.
+    def stop(self):
+        self._executor.shutdown()
+        self.wait()
+        self.node.destroy_node()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ros):
+        super().__init__()
+        self.ros = ros
+        self.color = None
+        self.layers = None
+        self.state = None
+        self.stopped = False            # 비상 정지가 걸려 있는지. 해제를 누를 때만 풀린다
+        self.last_status = 0.0          # 마지막으로 /task/status 를 받은 시각
+        self.last_warning = ''
+        self._shown_joints = None
+        self.setWindowTitle('FR5 픽앤플레이스')
+        self.resize(1600, 900)
+        self.setStyleSheet(STYLE)
+
+        root = QWidget()
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_header())
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(2)
+        body.addWidget(self._build_side_panel())
+        body.addWidget(self._build_center(), 1)
+        outer.addLayout(body, 1)
+        self.statusBar().showMessage('')
+
+        self.ros.status.connect(self.on_status)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(300)
+        self._view_timer = QTimer(self)
+        self._view_timer.timeout.connect(self.update_view)
+        self._view_timer.start(VIEW_PERIOD_MS)
+        self.refresh()
+        self.log('정보', 'GUI 시작. 상태 머신을 기다리는 중')
+
+    # ------------------------------------------------------------------ 화면 만들기
+    # 맨 위 줄: 프로그램 이름과 연결 표시.
+    def _build_header(self):
+        frame = QFrame()
+        frame.setObjectName('header')
+        frame.setFixedHeight(44)
+        layout = QHBoxLayout(frame)
+        layout.setContentsMargins(14, 0, 14, 0)
+        title = QLabel('FR5 픽앤플레이스')
+        title.setObjectName('appTitle')
+        layout.addWidget(title)
+        layout.addStretch(1)
+        self.link_label = QLabel()
+        self.link_label.setStyleSheet('background: transparent;')
+        layout.addWidget(self.link_label)
+        return frame
+
+    def _section(self, layout, text):
+        label = QLabel('▾  ' + text)
+        label.setObjectName('section')
+        layout.addWidget(label)
+
+    # "이름 [값]" 한 줄을 만들고 값 라벨을 돌려준다.
+    def _field(self, layout, name):
+        row = QHBoxLayout()
+        row.addWidget(QLabel(name))
+        value = QLabel('-')
+        value.setObjectName('field')
+        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        value.setFixedWidth(170)
+        row.addWidget(value)
+        layout.addLayout(row)
+        return value
+
+    # 왼쪽 패널: 색, 층 수, 주문 내용, 초기화/시작, 진행 상태, 비상 정지.
+    def _build_side_panel(self):
+        frame = QFrame()
+        frame.setFixedWidth(340)
+        outer = QVBoxLayout(frame)
+        outer.setContentsMargins(0, 0, 0, 0)
+        title = QLabel('주문')
+        title.setObjectName('panelTitle')
+        title.setAlignment(Qt.AlignCenter)
+        outer.addWidget(title)
+        layout = QVBoxLayout()
+        layout.setContentsMargins(14, 4, 14, 14)
+        layout.setSpacing(8)
+        outer.addLayout(layout, 1)
+
+        self._section(layout, '색')
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        self.color_group = QButtonGroup(self)
+        for i, (name, (bg, fg)) in enumerate(COLORS.items()):
+            b = QPushButton(name.upper())
+            b.setCheckable(True)
+            b.setMinimumHeight(44)
+            b.setStyleSheet(f'QPushButton {{ background: {bg}; color: {fg}; border: 2px solid {bg}; }}'
+                            f' QPushButton:checked {{ border: 4px solid white; font-weight: bold; }}'
+                            f' QPushButton:disabled:!checked {{ background: #44474d; color: #7d828b;'
+                            f' border-color: #44474d; }}')
+            b.clicked.connect(lambda _, n=name: self.pick_color(n))
+            self.color_group.addButton(b)
+            grid.addWidget(b, i // 2, i % 2)
+        layout.addLayout(grid)
+
+        self._section(layout, '층 수')
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        self.layer_group = QButtonGroup(self)
+        for n in range(1, MAX_LAYERS + 1):
+            b = QPushButton(str(n))
+            b.setObjectName('layer')
+            b.setCheckable(True)
+            b.setMinimumHeight(44)
+            b.clicked.connect(lambda _, v=n: self.pick_layers(v))
+            self.layer_group.addButton(b)
+            line.addWidget(b)
+        layout.addLayout(line)
+
+        self._section(layout, '주문 내용')
+        self.color_value = self._field(layout, '색')
+        self.layers_value = self._field(layout, '층 수')
+        self.order_label = self._field(layout, '글자 나열')
+        self.clear_button = QPushButton('✕   초기화')
+        self.clear_button.clicked.connect(self.clear_order)
+        layout.addWidget(self.clear_button)
+        self.start_button = QPushButton('▶   시작')
+        self.start_button.setObjectName('start')
+        self.start_button.setMinimumHeight(54)
+        self.start_button.clicked.connect(self.start)
+        layout.addWidget(self.start_button)
+        self.start_hint = QLabel('')
+        self.start_hint.setWordWrap(True)
+        self.start_hint.setStyleSheet('color: #9aa0aa; font-size: 13px;')
+        layout.addWidget(self.start_hint)
+
+        self._section(layout, '진행 상태')
+        self.state_label = QLabel('-')
+        self.state_label.setStyleSheet('font-size: 22px; font-weight: bold;')
+        self.state_label.setWordWrap(True)
+        layout.addWidget(self.state_label)
+        self.state_code = QLabel('')
+        self.state_code.setStyleSheet('color: #9aa0aa; font-family: monospace; font-size: 13px;')
+        layout.addWidget(self.state_code)
+        self.progress = QProgressBar()
+        self.progress.setMinimumHeight(24)
+        self.progress.setFormat('%v / %m')
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.warning_label = QLabel('')
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setStyleSheet('background: #5c4a14; color: #ffd978; padding: 8px; '
+                                         'border-radius: 4px;')
+        self.warning_label.hide()
+        layout.addWidget(self.warning_label)
+
+        layout.addStretch(1)
+        # 비상 정지: 어떤 상태에서도 눌리고 확인 창을 띄우지 않는다. 누른 뒤에는 "해제" 버튼이 된다.
+        self.estop_button = QPushButton('비상 정지')
+        self.estop_button.setObjectName('estop')
+        self.estop_button.setMinimumHeight(92)
+        self.estop_button.clicked.connect(self.estop)
+        layout.addWidget(self.estop_button)
+        return frame
+
+    # 가운데: 위에 3D 로봇 화면, 아래에 알림 기록 표. 사이 경계를 끌어 크기를 바꿀 수 있다.
+    def _build_center(self):
+        split = QSplitter(Qt.Vertical)
+        top = QWidget()
+        top_layout = QVBoxLayout(top)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
+        bar = QFrame()
+        bar.setObjectName('header')
+        bar_layout = QHBoxLayout(bar)
+        bar_layout.setContentsMargins(0, 0, 8, 0)
+        title = QLabel('로봇 화면')
+        title.setObjectName('viewTitle')
+        bar_layout.addWidget(title)
+        hint = QLabel('왼쪽 끌기: 회전   휠: 확대   가운데 끌기: 이동   파란 선: 손끝이 지나온 경로')
+        hint.setStyleSheet('background: transparent; color: #7d828b; font-size: 13px;')
+        bar_layout.addWidget(hint)
+        bar_layout.addStretch(1)
+        self.trail_button = QPushButton('경로 지우기')
+        self.trail_button.setObjectName('small')
+        self.trail_button.clicked.connect(self.clear_trail)
+        bar_layout.addWidget(self.trail_button)
+        top_layout.addWidget(bar)
+        self.view = self._make_view()
+        top_layout.addWidget(self.view, 1)
+        split.addWidget(top)
+
+        self.log_table = QTableWidget(0, 3)
+        self.log_table.setHorizontalHeaderLabels(['시각', '구분', '내용'])
+        self.log_table.verticalHeader().hide()
+        self.log_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.log_table.setSelectionMode(QAbstractItemView.NoSelection)
+        self.log_table.setColumnWidth(0, 100)
+        self.log_table.setColumnWidth(1, 80)
+        self.log_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.log_table.verticalHeader().setDefaultSectionSize(26)
+        split.addWidget(self.log_table)
+        split.setStretchFactor(0, 1)
+        split.setSizes([680, 190])
+        return split
+
+    # 3D 로봇 화면을 만든다. 라이브러리나 로봇 모델이 없으면 이유를 적은 빈 화면을 돌려준다.
+    def _make_view(self):
+        try:
+            from fr5_gui.robot_view import RobotView
+            try:
+                from fr5_task.points import Points
+                pts = Points()
+            except Exception:
+                pts = None
+            return RobotView(pts)
+        except Exception as e:
+            label = QLabel(f'로봇 화면을 띄울 수 없다\n{e}')
+            label.setAlignment(Qt.AlignCenter)
+            label.setStyleSheet('background: #1b1c1f; color: #7d828b; font-size: 18px;')
+            return label
+
+    # ------------------------------------------------------------------ 동작
+    # 알림 기록에 한 줄 더한다. kind 는 KIND_COLOR 의 이름.
+    def log(self, kind, text):
+        row = self.log_table.rowCount()
+        self.log_table.insertRow(row)
+        color = QColor(KIND_COLOR.get(kind, '#b8bcc4'))
+        for col, value in enumerate((time.strftime('%H:%M:%S'), kind, text)):
+            item = QTableWidgetItem(value)
+            item.setForeground(color)
+            self.log_table.setItem(row, col, item)
+        while self.log_table.rowCount() > LOG_MAX:      # 오래 켜 둬도 끝없이 늘지 않게
+            self.log_table.removeRow(0)
+        self.log_table.scrollToBottom()
+
+    # 알림 기록 전체를 글자로 (시험용).
+    def log_text(self):
+        t = self.log_table
+        return '\n'.join('  '.join(t.item(r, c).text() for c in range(3)) for r in range(t.rowCount()))
+
+    def pick_color(self, name):
+        self.color = name
+        self.refresh()
+
+    def pick_layers(self, n):
+        self.layers = n
+        self.refresh()
+
+    # 고른 색과 층 수를 지운다.
+    def clear_order(self):
+        self.color = None
+        self.layers = None
+        for group in (self.color_group, self.layer_group):
+            group.setExclusive(False)
+            for b in group.buttons():
+                b.setChecked(False)
+            group.setExclusive(True)
+        self.refresh()
+
+    def clear_trail(self):
+        if hasattr(self.view, 'clear_trail'):
+            self.view.clear_trail()
+
+    def connected(self):
+        return time.monotonic() - self.last_status < STATUS_TIMEOUT
+
+    # 새 주문을 보낼 수 있는 상태인지와, 안 되면 그 이유.
+    def can_start(self):
+        if self.stopped:
+            return False, '비상 정지 중이다. 해제를 누른다'
+        if not self.connected():
+            return False, '상태 머신과 연결되지 않았다'
+        if self.state not in READY_STATES:
+            return False, '작업 중에는 새 주문을 받지 않는다'
+        if self.color is None or self.layers is None:
+            return False, '색과 층 수를 고른다'
+        return True, ''
+
+    def start(self):
+        ok, _ = self.can_start()
+        if not ok:
+            return
+        self.clear_trail()
+        letters = self.ros.send_order(self.color, self.layers)
+        self.log('주문', f'{self.color.upper()} {self.layers} 보냄 (글자 {letters})')
+
+    # 비상 정지 버튼. 정지 중이 아니면 정지를, 정지 중이면 해제를 보낸다.
+    def estop(self):
+        if self.stopped:
+            self.ros.send_estop(False)
+            self.stopped = False
+            self.log('정보', '비상 정지 해제 보냄')
+        else:
+            self.ros.send_estop(True)
+            self.stopped = True
+            self.log('정지', '비상 정지 보냄')
+        self.refresh()
+
+    # /task/status 를 받을 때마다 불린다 (GUI 스레드).
+    def on_status(self, state, done, total, warning):
+        self.last_status = time.monotonic()
+        if state != self.state:
+            self.log('정지' if state in ('ESTOP', 'ERROR') else '상태', STATE_TEXT.get(state, state))
+            if state == 'ESTOP':            # 다른 곳에서 걸린 정지도 해제를 눌러야 풀린다
+                self.stopped = True
+            self.state = state
+        self.progress.setRange(0, max(total, 1))
+        self.progress.setValue(min(done, max(total, 1)))
+        if warning != self.last_warning:
+            self.last_warning = warning
+            if warning:
+                self.log('경고', warning)
+        self.refresh()
+
+    # 최신 관절 각도로 로봇 화면을 고친다. 값이 그대로면 다시 그리지 않는다.
+    def update_view(self):
+        joints = self.ros.joints
+        if joints is None or joints == self._shown_joints or not hasattr(self.view, 'set_joints'):
+            return
+        self._shown_joints = joints
+        self.view.set_joints(joints)
+
+    # 화면을 지금 상태에 맞춘다. 타이머로도 불려 연결 끊김을 잡아낸다.
+    def refresh(self):
+        linked = self.connected()
+        self.link_label.setText('●  상태 머신 연결됨' if linked else '●  연결 끊김')
+        self.link_label.setStyleSheet(f'background: transparent; font-weight: bold; '
+                                      f'color: {"#5fd38d" if linked else "#ff6b6b"};')
+        if linked and self.state:
+            self.state_label.setText(STATE_TEXT.get(self.state, self.state))
+            self.state_code.setText(self.state)
+        else:
+            self.state_label.setText('-')
+            self.state_code.setText('')
+        self.warning_label.setText(self.last_warning)
+        self.warning_label.setVisible(bool(self.last_warning) and linked)
+        self.color_value.setText(self.color.upper() if self.color else '-')
+        self.layers_value.setText(str(self.layers) if self.layers else '-')
+        if self.color and self.layers:
+            self.order_label.setText(make_order(self.color, self.layers)[0])
+        else:
+            self.order_label.setText('-')
+        text = '해제' if self.stopped else '비상 정지'
+        if self.estop_button.text() != text:
+            self.estop_button.setText(text)
+            self.estop_button.setProperty('stopped', self.stopped)
+            self.estop_button.style().unpolish(self.estop_button)     # 바뀐 속성으로 색을 다시 입힌다
+            self.estop_button.style().polish(self.estop_button)
+        ok, why = self.can_start()
+        self.start_button.setEnabled(ok)
+        self.start_hint.setText(why)
+        busy = linked and self.state not in READY_STATES
+        for b in self.color_group.buttons() + self.layer_group.buttons() + [self.clear_button]:
+            b.setEnabled(not busy)
+        joints_live = time.monotonic() - self.ros.joints_time < STATUS_TIMEOUT
+        self.statusBar().showMessage(
+            f'단계: {self.state if linked and self.state else "-"}     '
+            f'관절 각도: {"받는 중" if joints_live else "없음 (로봇 화면이 멈춰 있다)"}')
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        self._view_timer.stop()
+        self.ros.stop()
+        event.accept()
+
+
+def main():
+    rclpy.init()
+    app = QApplication(sys.argv)
+    ros = RosWorker()
+    win = MainWindow(ros)
+    ros.start()
+    win.showMaximized()
+    code = app.exec_()
+    rclpy.shutdown()
+    sys.exit(code)
+
+
+if __name__ == '__main__':
+    main()
