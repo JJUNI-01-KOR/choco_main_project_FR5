@@ -80,6 +80,7 @@ def nearest_equivalent(rz_deg, ref):
 class GraspPlan:
     final_rz: float             # 판 1 에 놓기 전에 마지막으로 집는 rz (손가락이 글자 위·아래 면을 잡음)
     first_rz: float = None      # 중간 재잡기가 필요할 때 처음 집는 rz (좌·우 면). 없으면 None
+    place_rz: float = None      # 이 계획으로 집었을 때 판 1 에 놓는 rz (final_rz 를 180° 바꿨으면 같이 바뀐다)
 
     @property
     def regrasp(self):
@@ -91,17 +92,23 @@ def plan_grasp(up_base_deg, open_up_down, open_left_right, place_rz_deg, face_de
 
     open_up_down   : 글자 위쪽·아래쪽 면 사이로 손가락이 들어갈 수 있다
     open_left_right: 글자 왼쪽·오른쪽 면 사이로 들어갈 수 있다
-    ref_rz_deg     : 지금 TCP rz. 좌·우 면으로 집을 때 손목이 덜 돌아가는 쪽(±90°)을 고른다.
+    ref_rz_deg     : 지금 TCP rz (스캔 자세). 손목이 덜 돌아가는 쪽을 고르는 기준이다.
+                     그리퍼는 대칭이라 rz 와 rz+180° 가 같은 면 쌍을 잡는다. rz+180° 로 집으면 놓는 rz 도
+                     180° 바꿔야 글자 방향이 같다 (plan.place_rz). 좌·우 면은 ±90° 중 가까운 쪽.
     """
-    final = grasp_rz(up_base_deg, place_rz_deg, face_deg)
+    raw = grasp_rz(up_base_deg, place_rz_deg, face_deg)
+    final, flip = raw, 0.0
+    if ref_rz_deg is not None and angle_diff(raw + 180.0, ref_rz_deg) < angle_diff(raw, ref_rz_deg):
+        final, flip = wrap180(raw + 180.0), 180.0
+    place = wrap180(place_rz_deg + flip)
     if open_up_down:
-        return GraspPlan(final_rz=final)
+        return GraspPlan(final_rz=final, place_rz=place)
     if not open_left_right:
         return None
     ref = final if ref_rz_deg is None else ref_rz_deg
     # 좌·우 면을 잡는 rz 는 final ± 90°. 둘은 같은 면 쌍을 잡고 손가락만 180° 뒤바뀐다
     first = min((wrap180(final + 90.0), wrap180(final - 90.0)), key=lambda r: angle_diff(r, ref))
-    return GraspPlan(final_rz=final, first_rz=first)
+    return GraspPlan(final_rz=final, first_rz=first, place_rz=place)
 
 
 def closing_axis_deg(rz_deg, place_rz_deg, face_deg):

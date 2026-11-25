@@ -117,3 +117,30 @@ def test_suggested_place_rz_closes_across_the_row():
     a, b = suggest_place_rz(-90.0, **REF)
     assert sorted((a, b)) == [pytest.approx(-88.85), pytest.approx(91.15)]
     assert check_fingers_across_row(a, -90.0, **REF) and check_fingers_across_row(b, -90.0, **REF)
+
+
+@pytest.mark.parametrize('up', [-90.0, -22.0, 40.0, 150.0])
+@pytest.mark.parametrize('ref', [-178.8, 0.0, 90.0, 170.0])
+def test_plan_flips_by_180_to_keep_wrist_near_reference_and_still_places_upright(up, ref):
+    plan = plan_grasp(up, True, False, PLACE_RZ, FACE, ref_rz_deg=ref)
+    raw = grasp_rz(up, PLACE_RZ, FACE)
+    # 가까운 쪽을 골랐다 (rz 와 rz+180° 중)
+    assert angle_diff(plan.final_rz, ref) <= angle_diff(raw, ref) + 1e-9
+    assert angle_diff(plan.final_rz, ref) <= 90.0 + 1e-9
+    # 어느 쪽으로 집어도 글자는 같은 방향으로 선다 (놓는 rz 를 같이 바꿨으므로)
+    assert angle_diff(upright_after_place(up, plan.final_rz, plan.place_rz), FACE) < 1e-6
+    # 손가락은 글자 위·아래 면을 잡는 축 그대로
+    assert axis_gap(closing_axis_deg(plan.final_rz, PLACE_RZ, FACE), up % 180.0) < 1e-6
+
+
+def test_plan_without_reference_keeps_original_place_rz():
+    plan = plan_grasp(-22.0, True, False, PLACE_RZ, FACE)
+    assert plan.final_rz == pytest.approx(grasp_rz(-22.0, PLACE_RZ, FACE))
+    assert plan.place_rz == pytest.approx(PLACE_RZ)
+
+
+def test_plan_regrasp_also_uses_flipped_final_and_consistent_place_rz():
+    plan = plan_grasp(-22.0, False, True, PLACE_RZ, FACE, ref_rz_deg=-178.8)
+    assert plan.regrasp
+    assert angle_diff(upright_after_place(-22.0, plan.final_rz, plan.place_rz), FACE) < 1e-6
+    assert angle_diff(plan.first_rz, plan.final_rz) == pytest.approx(90.0)
