@@ -5,6 +5,7 @@
   → 열린 축에 따라 집는 계획 (letter_pose.plan_grasp)
      · 위·아래 면이 열림: 바로 집는다 (rz 하나)
      · 좌·우 면만 열림 : 그 방향으로 집어 P_REORIENT 에 같은 rz 로 내려놓고, 위·아래 면으로 다시 집는다
+                          (P_REORIENT 는 판 1 위의 빈 자리여도 된다. 다시 집기에 실패하면 중단)
   → 접근점(Z_TRAY_PICK + APPROACH_OFFSET)으로 내려가 집기 → 올라와 파지 확인 (실패하면 다시 스캔, 최대 MAX_GRIP_RETRY)
 집은 큐브를 쥔 채 접근 높이에서 끝난다. 놓기는 다음 단계(letter_arrange)가 한다.
 pick_and_put_back 은 집어서 올렸다가 제자리에 내려놓는 시험용이다.
@@ -18,6 +19,7 @@ from collections import Counter
 from dataclasses import dataclass
 
 from . import cam_map
+from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
 from .letter_pose import check_fingers_across_row, plan_grasp
 from .letter_select import BLOCKED, Candidate, choose, open_faces
 from .robot_io import offset_pose
@@ -119,15 +121,16 @@ class LetterPick:
     def _pose(self, x, y, z, rz):
         return [x, y, z, self.orient[0], self.orient[1], rz]
 
-    def _grasp(self, x, y, z, rz, what):
+    def _grasp(self, x, y, z, rz, what, open_key='PICK_OPEN_PCT'):
         """(x, y) 위 접근점 → z 로 내려가 집기 → 접근점까지 들어 올려 파지 확인. 못 잡으면 손을 벌린다."""
         pick = self._pose(x, y, z, rz)
         above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
-        self.robot.open()
-        self.robot.movel(above, what=f'{what} 위')
-        self.robot.movel(pick, vel=self.robot.vel_pick, what=f'{what} 집기')
+        # 내려가기 전에 넉넉히 벌린다 (모드 2 와 같이 쓰는 GRIP_OPEN_PCT 는 그대로 둠)
+        self.robot.gripper(self.pts.get(open_key, self.pts['GRIP_OPEN_PCT']), what='gripper open')
+        self.robot.movel(above, vel=self.pts.get('VEL_APPROACH'), what=f'{what} 위')
+        self.robot.movel(pick, vel=self.pts.get('VEL_PICK_DOWN', self.robot.vel_pick), what=f'{what} 집기')
         self.robot.close_grip()
-        self.robot.movel(above, vel=self.robot.vel_pick, what=f'{what} 들기')
+        self.robot.movel(above, vel=self.pts.get('VEL_LIFT', self.robot.vel_pick), what=f'{what} 들기')
         if self.robot.grip_ok():
             self.carry_pose = above
             return True
@@ -142,14 +145,18 @@ class LetterPick:
         sx, sy, sz = self.pts.pose('P_REORIENT')[:3]
         if not self._grasp(pick.x, pick.y, float(self.pts['Z_TRAY_PICK']), plan.first_rz, '좌·우 면으로'):
             return False
+        # 상자 → 재잡기 자리(판 위)는 멀어서 직선 이동이 관절 한계에 걸린다 → 판에 놓을 때와 같은 이동을 쓴다.
         # 같은 손목 각도로 내려놓으면 큐브 방향이 그대로다 → 다시 잡는 각도는 plan.final_rz
-        down = self._pose(sx, sy, sz, plan.first_rz)
-        above = offset_pose(down, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
-        self.robot.movel(above, what='P_REORIENT 위')
-        self.robot.movel(down, vel=self.robot.vel_pick, what='P_REORIENT 내려놓기')
-        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
-        self.robot.movel(above, vel=self.robot.vel_pick, what='P_REORIENT 위 (후퇴)')
-        return self._grasp(sx, sy, sz, plan.final_rz, '위·아래 면으로 다시')
+        self.log(f'재잡기: P_REORIENT 에 잠깐 내려놓음 ({sx:.1f}, {sy:.1f}, z {sz:.1f})')
+        LetterPlace(self.robot, self.pts, log=self.log).place(sx, sy, sz, plan.first_rz, here=self.carry_pose)
+        # 손목은 큐브에서 먼 높이에서 돌린다
+        travel_z = float(self.pts.get('PLACE_TRAVEL_Z', TRAVEL_Z_DEFAULT))
+        self.robot.movej_to_pose(self._pose(sx, sy, travel_z, plan.final_rz), self.pts.joints('P_SCAN_PLATE1'),
+                                 vel=self.pts.get('VEL_CARRY'), what='재잡기: 손목 돌리기')
+        if not self._grasp(sx, sy, sz, plan.final_rz, '위·아래 면으로 다시', open_key='PLATE_OPEN_PCT'):
+            # 큐브가 그 자리에 남아 있어 다시 스캔해 계속하면 다음 큐브를 그 위에 내려놓게 된다
+            raise RuntimeError('P_REORIENT 에서 다시 집지 못함 → 중단. 그 자리의 큐브를 치운 뒤 다시 실행한다')
+        return True
 
     def pick(self, needed):
         """필요한 글자(Counter 또는 {글자: 개수}) 중 하나를 집는다. 큐브를 쥔 채 접근 높이에서 끝난다."""

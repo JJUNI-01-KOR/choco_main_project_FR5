@@ -55,7 +55,7 @@ def moves(lines):
     """dry_run 로그에서 직선 이동(MoveL) 자세 [x, y, z, rx, ry, rz] 목록. 로그는 '[dry_run] <이름>: P[...] vel'."""
     out = []
     for line in lines:
-        m = re.search(r'\[dry_run\] [^:]+: P\[([^\]]+)\] vel', line)
+        m = re.search(r'\[dry_run\] .+?: P\[([^\]]+)\] vel', line)          # 이름에 ':' 가 있어도 읽는다
         if m:
             out.append([float(v) for v in m.group(1).split(',')])
     return out
@@ -163,3 +163,53 @@ def test_refuses_to_start_if_place_rz_would_close_fingers_along_the_row(tmp_path
     pts._flat['PLACE_RZ_DEG'] = -179.656           # 지금 P_SLOT1_1 의 rz
     with pytest.raises(ValueError, match='옆 큐브'):
         LetterPick(RobotIO(pts, dry_run=True, log=lambda *_: None), pts, lambda: [])
+
+
+def test_pick_segment_speeds_can_be_set_separately(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    pts._flat.update(VEL_APPROACH=40, VEL_PICK_DOWN=6, VEL_LIFT=15)
+    assert pick.pick({'E': 1}).ok
+    speeds = [float(m.group(1)) for line in lines
+              for m in [re.search(r': P\[[^\]]+\] vel ([\d.]+)', line)] if m]
+    assert speeds == [40, 6, 15]
+
+
+def test_regrasp_carries_the_cube_to_the_spot_by_joint_moves(tmp_path):
+    # 상자 → 판은 직선 이동이 관절 한계에 걸린다(err 185). 높이 올라 관절 이동으로 가고, 손목도 높은 곳에서 돌린다
+    pick, robot, pts, lines = make(tmp_path, [[seen('L', 10.0, 20.0, ok0=True, ok90=False)]])
+    res = pick.pick({'L': 1})
+    assert res.ok and res.regrasped
+    joint = [[float(v) for v in m.group(1).split(',')] for line in lines
+             for m in [re.search(r'IK-MoveJ P\[([^\]]+)\]', line)] if m]
+    assert [p[:3] for p in joint] == [[-700.0, 200.0, 250.0]] * 2
+    assert joint[1][5] == pytest.approx(res.final_rz, abs=0.06) and joint[0][5] != joint[1][5]
+    straight = moves(lines)
+    first_at_spot = next(i for i, p in enumerate(straight) if p[0] == -700.0)
+    assert straight[first_at_spot - 1][2] == 250.0        # 상자에서는 똑바로 올라가기만 한다
+
+
+def test_failed_second_grasp_stops_instead_of_rescanning(tmp_path):
+    # 큐브가 재잡기 자리에 남아 있는데 계속하면 다음 큐브를 그 위에 내려놓는다
+    pick, robot, pts, lines = make(tmp_path, [[seen('L', 0, 0, ok0=True, ok90=False)]])
+    robot.sim_grip_results = [True, False]
+    with pytest.raises(RuntimeError, match='P_REORIENT'):
+        pick.pick({'L': 1})
+
+
+def test_opens_wider_before_going_down_to_a_cube(tmp_path):
+    # 70% 는 양옆 여유가 2.9mm 라 위치 오차에 손가락 끝이 큐브 윗면에 닿았다 (11/26 실물)
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    pts._flat['PICK_OPEN_PCT'] = 85
+    assert pick.pick({'E': 1}).ok
+    first_move = next(i for i, line in enumerate(lines) if ' 위: P[' in line)
+    opened = [line for line in lines[:first_move] if 'gripper open' in line]
+    assert opened and ': 85' in opened[-1]
+
+
+def test_opens_fully_on_the_plate_but_not_in_the_box(tmp_path):
+    # 판 위는 손가락이 글자 줄과 직각으로 벌어져 활짝 열어도 된다. 상자는 옆 큐브 때문에 덜 연다
+    pick, robot, pts, lines = make(tmp_path, [[seen('L', 0, 0, ok0=True, ok90=False)]])
+    pts._flat.update(PICK_OPEN_PCT=80, PLATE_OPEN_PCT=100)
+    assert pick.pick({'L': 1}).ok
+    opened = [int(m.group(1)) for line in lines for m in [re.search(r'gripper open: (\d+)%', line)] if m]
+    assert opened == [80, 100, 100]          # 상자에서 집기, 재잡기 자리에 놓기, 거기서 다시 집기

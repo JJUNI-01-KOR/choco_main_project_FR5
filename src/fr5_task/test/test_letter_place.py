@@ -18,6 +18,8 @@ POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
 
 def make():
     pts = Points(POINTS)
+    for key in [k for k in pts._flat if k.startswith('VEL_')]:   # 구간 속도를 안 준 기본 동작을 시험한다
+        del pts._flat[key]
     lines = []
     return LetterPlace(RobotIO(pts, dry_run=True, log=lines.append), pts, lines.append), pts, lines
 
@@ -71,3 +73,10 @@ def test_letter_ends_up_facing_letter_up_deg_for_picked_cube():
                       ref_rz_deg=-178.8)
     after = lp.expected_up_deg(-21.0, plan.final_rz, plan.place_rz)
     assert angle_diff(after, float(pts['LETTER_UP_DEG'])) < 1e-6          # 놓은 뒤 글자 위쪽 = -90° (사람 쪽에서 읽힘)
+
+
+def test_each_segment_speed_can_be_set_separately():
+    lp, pts, lines = make()
+    pts._flat.update(VEL_LIFT=11, VEL_CARRY=22, VEL_PLACE_DOWN=5, VEL_PLACE_UP=33)
+    lp.place(0.0, 0.0, 0.0, 91.15, here=[1.0, 2.0, 80.0, 0.0, 0.0, 0.0])
+    assert [v for _, _, v in moves(lines)] == [11, 22, 5, 33]

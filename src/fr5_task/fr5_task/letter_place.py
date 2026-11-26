@@ -39,17 +39,20 @@ class LetterPlace:
         self.log(f'놓기: ({x:.1f}, {y:.1f}, z {z:.1f}), 손목 {place_rz:.1f}°, 이동 높이 z {travel_z:.0f}')
         # 1) 쥔 자리에서 똑바로 올라가 손목 방향 그대로 이동 높이로
         up = self._pose(here[0], here[1], travel_z, here[5])
-        self.robot.movel(up, vel=self.robot.vel_pick, what='놓기: 쥔 채 올라감')
+        self.robot.movel(up, vel=self.pts.get('VEL_LIFT', self.robot.vel_pick), what='놓기: 쥔 채 올라감')
         # 2) 목적지 위로 옆 이동하면서 손목을 놓는 각도로 돌림
         over = self._pose(x, y, travel_z, place_rz)
         #    직선 이동은 J6 가 한계를 넘는 경우가 있어(err 185, 11/26 실물) 관절 이동으로 간다
-        self.robot.movej_to_pose(over, self.pts.joints('P_SCAN_PLATE1'), what='놓기: 목적지 위로')
+        self.robot.movej_to_pose(over, self.pts.joints('P_SCAN_PLATE1'),
+                                 vel=self.pts.get('VEL_CARRY'), what='놓기: 목적지 위로')
         # 3) 천천히 내려가 놓는 높이로
         down = self._pose(x, y, z, place_rz)
-        self.robot.movel(down, vel=self.robot.vel_pick, what='놓기: 내려감')
+        self.robot.movel(down, vel=self.pts.get('VEL_PLACE_DOWN', self.robot.vel_pick), what='놓기: 내려감')
         # 4) 천천히 열고 똑바로 올라감
-        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
-        self.robot.movel(offset_pose(down, dz=travel_z - z), vel=self.robot.vel_pick, what='놓기: 올라감')
+        self.robot.gripper(self.pts.get('PLATE_OPEN_PCT', self.pts['GRIP_OPEN_PCT']),
+                           speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10), what='gripper open')
+        self.robot.movel(offset_pose(down, dz=travel_z - z), vel=self.pts.get('VEL_PLACE_UP', self.robot.vel_pick),
+                         what='놓기: 올라감')
         if back_to:
             self.robot.move_point(back_to)
         return down
