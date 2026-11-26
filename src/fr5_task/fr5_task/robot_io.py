@@ -92,6 +92,26 @@ class RobotIO:
         self._check(self.robot.MoveJ(list(joints), tool=self.tool, user=0, vel=vel), what)
         self._guard()
 
+    def movej_to_pose(self, pose, ref_joints, vel=None, what='MoveJ(pose)'):
+        """직교좌표 pose 의 관절값을 역기구학으로 구해 관절 이동한다.
+
+        직선 이동(MoveL)이 관절 한계에 걸리는(err 185) 큰 이동에 쓴다. 손끝 경로는 직선이 아니다.
+        ref_joints: 비슷한 팔 모양의 티칭 관절값. 구한 해의 j3 방향이나 j5 가 크게 다르면 움직이지 않는다.
+        """
+        self._guard()
+        vel = self.vel_move if vel is None else vel
+        if self.dry_run:
+            self._sim_pose = list(pose)
+            self.log(f'[dry_run] {what}: IK-MoveJ P{_fmt(pose)} vel {vel}')
+            return
+        ret = self.robot.GetInverseKinRef(0, list(pose), list(ref_joints))
+        if not isinstance(ret, tuple) or ret[0] != 0 or ret[1] is None:
+            raise RobotError(f'{what}: 역기구학 해가 없음: {ret}')
+        joints = list(ret[1])
+        if joints[2] * ref_joints[2] < 0 or abs(joints[4] - ref_joints[4]) > 45:
+            raise RobotError(f'{what}: 역기구학 해의 팔 모양이 기준과 다름 J{_fmt(joints)} → 움직이지 않음')
+        self.movej(joints, vel, what=what)
+
     def movel(self, pose, vel=None, user=0, what='MoveL'):
         """직교좌표 [x, y, z, rx, ry, rz] 로 직선 이동 (블로킹)."""
         self._guard()
