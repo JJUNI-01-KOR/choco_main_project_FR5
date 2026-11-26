@@ -80,3 +80,11 @@ def test_each_segment_speed_can_be_set_separately():
     pts._flat.update(VEL_LIFT=11, VEL_CARRY=22, VEL_PLACE_DOWN=5, VEL_PLACE_UP=33)
     lp.place(0.0, 0.0, 0.0, 91.15, here=[1.0, 2.0, 80.0, 0.0, 0.0, 0.0])
     assert [v for _, _, v in moves(lines)] == [11, 22, 5, 33]
+
+
+def test_return_after_placing_has_its_own_speed():
+    lp, pts, lines = make()
+    pts._flat['VEL_RETURN'] = 44
+    lp.place(0.0, 0.0, 0.0, 91.15, here=[1.0, 2.0, 80.0, 0.0, 0.0, 0.0], back_to='P_SCAN_BOX1_0')
+    back = [line for line in lines if 'P_SCAN_BOX1_0' in line]
+    assert back and back[-1].endswith('vel 44')

@@ -97,6 +97,7 @@ SPEEDS = {
     'vel_carry': ('VEL_CARRY', '상자에서 판으로 이동'),
     'vel_place_down': ('VEL_PLACE_DOWN', '판에 내려놓으러 내려감'),
     'vel_place_up': ('VEL_PLACE_UP', '놓고 올라감'),
+    'vel_return': ('VEL_RETURN', '놓은 뒤 상자로 복귀'),
 }
 
 
