@@ -49,7 +49,8 @@ class LetterPlace:
         down = self._pose(x, y, z, place_rz)
         self.robot.movel(down, vel=self.pts.get('VEL_PLACE_DOWN', self.robot.vel_pick), what='놓기: 내려감')
         # 4) 천천히 열고 똑바로 올라감
-        self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
+        self.robot.gripper(self.pts.get('PLATE_OPEN_PCT', self.pts['GRIP_OPEN_PCT']),
+                           speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10), what='gripper open')
         self.robot.movel(offset_pose(down, dz=travel_z - z), vel=self.pts.get('VEL_PLACE_UP', self.robot.vel_pick),
                          what='놓기: 올라감')
         if back_to:
