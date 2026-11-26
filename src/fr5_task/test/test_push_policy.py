@@ -63,8 +63,9 @@ def test_frame_recovers_rotation_and_round_trip():
 
 
 def test_frame_from_points_uses_corner_cubes():
-    f = frame_from_points(Points(POINTS))
-    assert f.cx == pytest.approx(195.1, abs=0.1)
+    pts = Points(POINTS)                     # 측정값은 다시 잴 때마다 바뀐다 (tools/calib/measure_box1_corners.py)
+    f, want = frame_from_points(pts), frame_from_corner_cubes(pts['BOX1_CORNER_CUBES'])
+    assert (f.cx, f.cy, f.rot_deg) == pytest.approx((want.cx, want.cy, want.rot_deg))
 
 
 # ---------------------------------------------------------------- 손목 각도
