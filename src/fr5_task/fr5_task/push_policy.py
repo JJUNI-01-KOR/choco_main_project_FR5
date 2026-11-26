@@ -159,12 +159,12 @@ def push_rz(theta_deg, grip_axis_deg, ref_rz_deg, turn_sign=1.0, near_rz=None):
     """손가락이 미는 방향과 직각으로 닫히는(= 닫힌 손가락의 평평한 면이 미는 방향을 보는) TCP rz.
 
     letter_pose.finger_axis_deg(rz) = grip_axis + sign·(rz - ref_rz) 가 theta + 90° 가 되는 rz.
-    rz 와 rz+180° 는 같은 모양이라 near_rz(지금 손목)에 가까운 쪽을 고른다.
+    rz 와 rz+180° 는 같은 모양이라 near_rz(지금 손목)에 가까운 쪽을 고른다. 돌려주는 값은 [-180, 180).
     """
     rz = ref_rz_deg + (theta_deg + 90.0 - grip_axis_deg) * turn_sign
     ref = ref_rz_deg if near_rz is None else near_rz
     rz = rz + 180.0 * round((ref - rz) / 180.0)
-    return rz
+    return (rz + 180.0) % 360.0 - 180.0
 
 
 class PushPolicy:

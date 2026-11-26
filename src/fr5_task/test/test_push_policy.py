@@ -77,7 +77,8 @@ def test_push_rz_closes_fingers_across_push(theta, sign):
     axis = finger_axis_deg(rz, 0.0, ref, sign)
     assert (axis - (theta + 90.0)) % 180.0 == pytest.approx(0.0, abs=1e-6) or \
         (axis - (theta + 90.0)) % 180.0 == pytest.approx(180.0, abs=1e-6)
-    assert abs(rz - ref) <= 90.0 + 1e-6          # rz 와 rz+180 중 지금 손목에 가까운 쪽
+    assert abs((rz - ref + 180.0) % 360.0 - 180.0) <= 90.0 + 1e-6     # rz 와 rz+180 중 지금 손목에 가까운 쪽
+    assert -180.0 <= rz < 180.0                   # 컨트롤러가 쓰는 각도 범위
 
 
 # ---------------------------------------------------------------- 관측
