@@ -7,6 +7,7 @@
 
   --place-at P_SLOT1_1 : 집은 뒤 그 점의 (x, y, z) 로 옮겨 글자가 정면(LETTER_UP_DEG)으로 서게 내려놓는다.
            손목 방향은 점의 rz 가 아니라 집을 때 정한 값(place_rz)을 쓴다. --place-xy X Y --place-z Z 로 좌표를 직접 줄 수도 있다.
+  --word RED --digit 1 : 주문의 글자를 하나씩 집어 판 1 에 놓는다 (--need 대신. letter_arrange)
   --step : 로봇이 움직이거나 그리퍼를 쓸 때마다 Enter 로 확인을 받는다 (q 를 치면 그 자리에서 중단). 첫 실물 시험에 쓴다.
   --dry  : 로봇은 움직이지 않고 어디로 어떻게 움직일지 로그로만 보여 준다. 카메라는 진짜로 쓴다.
            로봇이 지금 P_SCAN_BOX1_0 에 서 있어야 한다 (웹 화면에서 먼저 이동). 현재 TCP 를 읽기만 해서
@@ -39,6 +40,8 @@ from ultralytics import YOLO
 import orient_common  # noqa: F401  (src/fr5_vision 을 import 경로에 올린다)
 WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_task'))
+from fr5_task.letter_arrange import arrange                           # noqa: E402
+from fr5_task.letter_layout import layout                             # noqa: E402
 from fr5_task.letter_pick import CalibrationMissing, LetterPick       # noqa: E402
 from fr5_task.letter_place import LetterPlace                         # noqa: E402
 from fr5_task.letter_select import BLOCKED, DIRECT, open_faces         # noqa: E402
@@ -125,7 +128,9 @@ def main():
     ap = argparse.ArgumentParser(description='상자 1 에서 글자 큐브 집기 시험')
     ap.add_argument('--model', required=True)
     ap.add_argument('--orient', required=True)
-    ap.add_argument('--need', required=True, help='필요한 글자(쉼표). 예: 2 또는 E,L,2')
+    ap.add_argument('--need', default='', help='필요한 글자(쉼표). 예: 2 또는 E,L,2')
+    ap.add_argument('--word', default='', help='판 1 에 배열할 단어 (예: RED)')
+    ap.add_argument('--digit', default='', help='배열할 숫자 (예: 1)')
     ap.add_argument('--dry', action='store_true', help='로봇은 움직이지 않는다')
     ap.add_argument('--step', action='store_true', help='동작마다 Enter 로 확인 (첫 실물 시험용)')
     ap.add_argument('--place-at', default='', help='집은 큐브를 내려놓을 티칭 점 이름 (예: P_SLOT1_1)')
@@ -143,7 +148,14 @@ def main():
             sys.exit('BOX1_CAM_A/T 가 비어 있다. 먼저 tools/calib/set_box1_cam.py 로 잰다 (--dry 로는 흐름만 볼 수 있다)')
         print('!! BOX1_CAM_A/T 가 비어 있어 가짜 변환을 쓴다. 로봇 좌표는 틀리고 움직임의 순서와 손목 각도만 본다')
         pts._flat['BOX1_CAM_A'], pts._flat['BOX1_CAM_T'] = FAKE_A, FAKE_T
+    if bool(a.need) == bool(a.word):
+        sys.exit('--need 와 --word 중 하나만 준다')
+    if a.word and (a.put_back or a.place_at or a.place_xy):
+        sys.exit('--word 는 --put-back, --place-at, --place-xy 와 같이 쓸 수 없다')
     needed = Counter(x.strip().upper() for x in a.need.split(',') if x.strip())
+    if a.word:
+        needed = Counter(a.word.upper() + a.digit)
+        layout(pts, a.word, a.digit)                # 티칭·글자 수가 틀리면 카메라를 열기 전에 멈춘다
     dest = None                                    # 내려놓을 (x, y, z)
     if a.place_at:
         pose = pts.pose(a.place_at)
@@ -163,7 +175,11 @@ def main():
     out_dir = os.path.join(WS, 'records', 'pick_run')
     os.makedirs(out_dir, exist_ok=True)
 
+    picked_px = []                                  # --dry: 이미 "집은" 큐브 (실제로는 상자에 그대로 있다)
+
     def on_target(target, plan):
+        if a.dry:
+            picked_px.append(target.ref['seen'].px)
         vis = draw_scan(shown['bgr'], shown['seen'], cam.K[0][0], needed, target)
         cv2.imwrite(os.path.join(out_dir, time.strftime('%m%d_%H%M%S_pick.png')), vis)
         show(vis)
@@ -179,6 +195,7 @@ def main():
             depth = med.push(d)
         try:
             seen = scan_letters(bgr, depth, cam.K, yolo, net, tracker, conf=a.conf)
+            seen = [s for s in seen if all(math.dist(s.px, p) > 15 for p in picked_px)]
             shown['bgr'], shown['seen'] = bgr, seen
             show(draw_scan(bgr, seen, cam.K[0][0], needed))
             return seen
@@ -210,6 +227,10 @@ def main():
         if not a.dry:
             input(f'\n로봇이 움직인다 (속도 {a.vel:.0f}%). 비상 정지 버튼을 손 닿는 곳에 두고 Enter (그만두려면 Ctrl+C) ')
         robot.connect()
+        if a.word:
+            res = arrange(pick, LetterPlace(robot, pts), pts, a.word, a.digit)
+            print('\n결과:', res)
+            return
         res = (pick.pick_and_put_back if a.put_back else pick.pick)(needed)
         print('\n결과:', res)
         if res.ok and dest is not None:
@@ -221,6 +242,8 @@ def main():
             print('큐브를 쥔 채 서 있다. 내려놓으려면 로봇을 직접 조작하거나 --put-back 으로 다시 실행')
     except CalibrationMissing as e:
         sys.exit(str(e))
+    except RuntimeError as e:                       # 로봇 오류, 재잡기 자리 없음, 사용자가 q 로 중단
+        sys.exit(f'중단: {e}\n큐브를 쥔 채 멈췄을 수 있다. 주변을 확인하고 조그로 옮긴다')
     finally:
         cv2.destroyAllWindows()
         cam.stop()

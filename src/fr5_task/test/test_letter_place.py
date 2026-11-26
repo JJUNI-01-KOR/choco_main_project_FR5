@@ -25,7 +25,7 @@ def make():
 def moves(lines):
     out = []
     for line in lines:
-        m = re.search(r'\[dry_run\] (.+?): P\[([^\]]+)\] vel ([\d.]+)', line)
+        m = re.search(r'\[dry_run\] (.+?): (?:IK-MoveJ )?P\[([^\]]+)\] vel ([\d.]+)', line)
         if m:
             out.append((m.group(1), [float(v) for v in m.group(2).split(',')], float(m.group(3))))
     return out

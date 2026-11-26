@@ -40,8 +40,8 @@ mode1:
   SLOT_MAX: 6                      # 글자 최대 6개 (ORANGE, YELLOW, PURPLE). 숫자 큐브는 따로
   LETTER_ROW_PLATE_XY: [167, 161]  # 글자 줄 가운데 (판 x 16.7, y 16.1 cm)
   DIGIT_PLATE_XY: [167, 73]        # 숫자 큐브 (판 x 16.7, y 7.3 cm)
-  P_PLATE1_ORIGIN: null            # 미티칭. 판 원점 모서리에 손가락 끝을 댄 직교좌표. base 좌표로 바꾸는 기준
-  P_PLATE1_XEND: null              # 미티칭. 같은 긴 변(원점과 같은 -Y 쪽 변)의 반대쪽 끝 모서리 = base -X 쪽. 원점과 이 점으로 SLOT_DIR(긴 변 방향)을 구한다
+  P_PLATE1_ORIGIN: {p: [-495.925, -40.432, -13.551, 2.951, -1.207, -175.798], user: 0}   # 11/26 티칭. 사람에게서 먼 변의 로봇 쪽 모서리. XY 만 쓴다
+  P_PLATE1_XEND: {p: [-824.318, -46.773, -3.826, -4.069, -1.994, -179.367], user: 0}   # 11/26 티칭. 같은 변의 반대쪽 끝. XY 만 쓴다 (z 는 판에 안 닿은 값)
   P_REORIENT: null                 # 미티칭. 좌·우 면으로 집은 큐브를 잠깐 내려놓는 빈 자리(주변 5 cm 비움). 놓는 자세(PLACE_RZ_DEG)와 같은 방향으로 티칭
   # 글자 방향 (letter_pose.py). 각도는 base 에서 위에서 본 반시계 +, base +x 가 0°
   LETTER_UP_DEG: -90      # 11/25 결정. 글자 위쪽이 base -Y 를 향함 (사람이 +Y 쪽에서 -Y 를 보고 읽음). PLACE_RZ(판 1 에 놓을 때 rz) 와 90° 배수 차이여야 함
