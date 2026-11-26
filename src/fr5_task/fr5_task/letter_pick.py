@@ -124,10 +124,10 @@ class LetterPick:
         pick = self._pose(x, y, z, rz)
         above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
         self.robot.open()
-        self.robot.movel(above, what=f'{what} 위')
-        self.robot.movel(pick, vel=self.robot.vel_pick, what=f'{what} 집기')
+        self.robot.movel(above, vel=self.pts.get('VEL_APPROACH'), what=f'{what} 위')
+        self.robot.movel(pick, vel=self.pts.get('VEL_PICK_DOWN', self.robot.vel_pick), what=f'{what} 집기')
         self.robot.close_grip()
-        self.robot.movel(above, vel=self.robot.vel_pick, what=f'{what} 들기')
+        self.robot.movel(above, vel=self.pts.get('VEL_LIFT', self.robot.vel_pick), what=f'{what} 들기')
         if self.robot.grip_ok():
             self.carry_pose = above
             return True

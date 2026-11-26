@@ -93,6 +93,17 @@ def show(vis, title='pick run (green=direct orange=regrasp red=blocked yellow=PI
     cv2.waitKey(1)
 
 
+# 구간별 속도 옵션 → (points 키, 설명). 안 주면: 이동은 --vel, 내리고 드는 동작은 min(--vel, 10)
+SPEEDS = {
+    'vel_approach': ('VEL_APPROACH', '집을 큐브 위로 이동'),
+    'vel_pick_down': ('VEL_PICK_DOWN', '집으러 내려감'),
+    'vel_lift': ('VEL_LIFT', '집어 들기, 쥔 채 올라감'),
+    'vel_carry': ('VEL_CARRY', '상자에서 판으로 이동'),
+    'vel_place_down': ('VEL_PLACE_DOWN', '판에 내려놓으러 내려감'),
+    'vel_place_up': ('VEL_PLACE_UP', '놓고 올라감'),
+}
+
+
 def add_step_confirm(robot, ask=input):
     """로봇이 움직이거나 그리퍼를 쓰기 전에 사람의 확인을 받는다. q 를 치면 EStop 으로 중단한다."""
     def wrap(name, describe):
@@ -141,11 +152,20 @@ def main():
     ap.add_argument('--push-model', default='', help='밀기 정책 모델 (예: models/push_policy.pt). 주면 막힌 큐브를 밀어서 집는다')
     ap.add_argument('--put-back', action='store_true', help='집어서 들었다가 제자리에 내려놓는다')
     ap.add_argument('--vel', type=float, default=10.0, help='이동 속도 [%%] (기본 10)')
+    for name, (_, text) in SPEEDS.items():
+        ap.add_argument('--' + name.replace('_', '-'), type=float, help=text + ' 속도 [%%]')
     ap.add_argument('--conf', type=float, default=0.4)
     ap.add_argument('--ip', default=DEFAULT_IP)
     a = ap.parse_args()
 
     pts = Points(SRC_YAML)
+    for name, (key, text) in SPEEDS.items():
+        value = getattr(a, name)
+        if value is not None:
+            if not 1 <= value <= 100:
+                sys.exit(f'--{name.replace("_", "-")} 는 1~100')
+            pts._flat[key] = value
+            print(f'속도 {text}: {value:.0f}%')
     if pts.get('BOX1_CAM_A') is None:
         if not a.dry:
             sys.exit('BOX1_CAM_A/T 가 비어 있다. 먼저 tools/calib/set_box1_cam.py 로 잰다 (--dry 로는 흐름만 볼 수 있다)')

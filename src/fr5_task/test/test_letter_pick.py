@@ -163,3 +163,12 @@ def test_refuses_to_start_if_place_rz_would_close_fingers_along_the_row(tmp_path
     pts._flat['PLACE_RZ_DEG'] = -179.656           # 지금 P_SLOT1_1 의 rz
     with pytest.raises(ValueError, match='옆 큐브'):
         LetterPick(RobotIO(pts, dry_run=True, log=lambda *_: None), pts, lambda: [])
+
+
+def test_pick_segment_speeds_can_be_set_separately(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    pts._flat.update(VEL_APPROACH=40, VEL_PICK_DOWN=6, VEL_LIFT=15)
+    assert pick.pick({'E': 1}).ok
+    speeds = [float(m.group(1)) for line in lines
+              for m in [re.search(r': P\[[^\]]+\] vel ([\d.]+)', line)] if m]
+    assert speeds == [40, 6, 15]
