@@ -1,7 +1,7 @@
 """김예은 파트: 쥐고 있는 글자 큐브를 한 좌표에 글자가 정면으로 서게 내려놓기.
 
 letter_pick 이 큐브를 쥔 채 접근 높이에서 끝나면, 그 자리에서
-  똑바로 올라감 → 옆으로 (x, y) 위까지 이동하며 손목을 place_rz 로 돌림 → 천천히 내려감
+  똑바로 올라감 → 관절 이동으로 (x, y) 위까지 가며 손목을 place_rz 로 돌림 → 천천히 내려감
   → 천천히 열기 → 똑바로 올라감
 놓을 때 손목 각도 place_rz 는 집을 때 정해진다 (letter_pose.plan_grasp 의 plan.place_rz):
   글자 위쪽이 놓은 뒤 LETTER_UP_DEG 방향이 되도록, 집은 손목 각도와 짝이 되는 값이다.
@@ -42,7 +42,8 @@ class LetterPlace:
         self.robot.movel(up, vel=self.robot.vel_pick, what='놓기: 쥔 채 올라감')
         # 2) 목적지 위로 옆 이동하면서 손목을 놓는 각도로 돌림
         over = self._pose(x, y, travel_z, place_rz)
-        self.robot.movel(over, what='놓기: 목적지 위로')
+        #    직선 이동은 J6 가 한계를 넘는 경우가 있어(err 185, 11/26 실물) 관절 이동으로 간다
+        self.robot.movej_to_pose(over, self.pts.joints('P_SCAN_PLATE1'), what='놓기: 목적지 위로')
         # 3) 천천히 내려가 놓는 높이로
         down = self._pose(x, y, z, place_rz)
         self.robot.movel(down, vel=self.robot.vel_pick, what='놓기: 내려감')
