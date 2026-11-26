@@ -40,6 +40,7 @@ import cv2
 from ultralytics import YOLO
 
 import orient_common  # noqa: F401  (src/fr5_vision 을 import 경로에 올린다)
+from live_view import LiveView
 WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_task'))
 from fr5_task.letter_arrange import arrange                           # noqa: E402
@@ -86,11 +87,6 @@ def draw_scan(bgr, seen, fx, needed, target=None):
         cv2.putText(vis, 'PICK', (int(s.px[0]) - 22, int(s.px[1]) - int(side)), cv2.FONT_HERSHEY_SIMPLEX, 0.9,
                     (0, 255, 255), 3)
     return vis
-
-
-def show(vis, title='pick run (green=direct orange=regrasp red=blocked yellow=PICK)'):
-    cv2.imshow(title, vis)
-    cv2.waitKey(1)
 
 
 # 구간별 속도 옵션 → (points 키, 설명). 안 주면: 이동은 --vel, 내리고 드는 동작은 min(--vel, 10)
@@ -194,6 +190,7 @@ def main():
 
     yolo, net = YOLO(a.model), load_model(os.path.expanduser(a.orient))
     cam = D435()
+    view = LiveView(cam)
     med, tracker = DepthMedian(5), FaceTracker()
 
     shown = {}
@@ -207,22 +204,22 @@ def main():
             picked_px.append(target.ref['seen'].px)
         vis = draw_scan(shown['bgr'], shown['seen'], cam.K[0][0], needed, target)
         cv2.imwrite(os.path.join(out_dir, time.strftime('%m%d_%H%M%S_pick.png')), vis)
-        show(vis)
+        view.show(vis)
 
     def detect():
         """멈춘 뒤 여러 장을 찍어 depth 를 합치고 한 번 판정한다."""
         time.sleep(0.3)
         for _ in range(10):                         # 버퍼에 남은 옛 프레임(로봇이 움직이던 때)을 버린다
-            cam.grab()
+            view.grab()
         bgr, depth = None, None
         for _ in range(FRAMES):
-            bgr, d = cam.grab()
+            bgr, d = view.grab()
             depth = med.push(d)
         try:
             seen = scan_letters(bgr, depth, cam.K, yolo, net, tracker, conf=a.conf)
             seen = [s for s in seen if all(math.dist(s.px, p) > 15 for p in picked_px)]
             shown['bgr'], shown['seen'] = bgr, seen
-            show(draw_scan(bgr, seen, cam.K[0][0], needed))
+            view.show(draw_scan(bgr, seen, cam.K[0][0], needed))
             return seen
         except ValueError as e:                     # 바닥을 맞출 depth 가 부족함 등 (카메라가 엉뚱한 곳을 봄)
             print('카메라 판정 실패:', e)
@@ -238,6 +235,7 @@ def main():
             if joints is not None:
                 off = max(abs(x - y) for x, y in zip(joints, pts.joints('P_SCAN_BOX1_0')))
                 if off > 1.5:
+                    view.close()
                     cam.stop()
                     sys.exit(f'로봇이 P_SCAN_BOX1_0 에서 {off:.1f}° 떨어져 있다. 카메라가 상자 1 을 보고 있지 않아 '
                              '결과가 의미 없다. 웹 화면에서 P_SCAN_BOX1_0 으로 이동한 뒤 다시 실행한다')
@@ -274,7 +272,7 @@ def main():
     except RuntimeError as e:                       # 로봇 오류, 재잡기 자리 없음, 사용자가 q 로 중단
         sys.exit(f'중단: {e}\n큐브를 쥔 채 멈췄을 수 있다. 주변을 확인하고 조그로 옮긴다')
     finally:
-        cv2.destroyAllWindows()
+        view.close()
         cam.stop()
         robot.close()
 
