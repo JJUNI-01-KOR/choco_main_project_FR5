@@ -79,8 +79,8 @@ def test_direct_pick_goes_to_converted_position_with_up_down_grip(tmp_path):
     assert (res.x, res.y) == pytest.approx((-10.0, 20.0))
     assert down[:3] == pytest.approx([-10.0, 20.0, float(pts['Z_TRAY_PICK'])], abs=0.06)   # 로그는 소수 첫째 자리
     assert above[2] == pytest.approx(down[2] + 80.0, abs=0.06) and up == above
-    # 글자 위쪽 사진 -90° → base 에서 A 로 옮기면 -90° (y 는 그대로, 위쪽 = -y). 놓는 자세가 -88.85 이므로 rz 는 그대로
-    assert down[5] == pytest.approx(-88.85, abs=0.06)
+    # 글자 위쪽 사진 -90° → base 에서 A 로 옮기면 -90° (y 는 그대로, 위쪽 = -y) = LETTER_UP_DEG 이므로 rz = 놓는 rz
+    assert down[5] == pytest.approx(float(pts['PLACE_RZ_DEG']), abs=0.06)
     assert any('gripper close' in l for l in lines) and not any('P_REORIENT' in l for l in lines)
 
 
