@@ -54,5 +54,5 @@ class LetterPlace:
         self.robot.movel(offset_pose(down, dz=travel_z - z), vel=self.pts.get('VEL_PLACE_UP', self.robot.vel_pick),
                          what='놓기: 올라감')
         if back_to:
-            self.robot.move_point(back_to)
+            self.robot.move_point(back_to, vel=self.pts.get('VEL_RETURN'))
         return down

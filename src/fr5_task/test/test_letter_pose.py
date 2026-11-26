@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'
 from fr5_task.letter_pose import (angle_diff, calibrate_cam_yaw, check_fingers_across_row,   # noqa: E402
                                   check_place_config, closing_axis_deg, finger_axis_deg,
                                   grasp_rz, image_up_to_base, nearest_equivalent, plan_grasp,
-                                  suggest_place_rz, upright_after_place)
+                                  plan_options, suggest_place_rz, upright_after_place)
 
 PLACE_RZ = -179.656     # P_SLOT1_1 의 rz
 FACE = 90.0             # 글자 위쪽이 base +y 를 향하게 (예시)
@@ -121,16 +121,25 @@ def test_suggested_place_rz_closes_across_the_row():
 
 @pytest.mark.parametrize('up', [-90.0, -22.0, 40.0, 150.0])
 @pytest.mark.parametrize('ref', [-178.8, 0.0, 90.0, 170.0])
-def test_plan_flips_by_180_to_keep_wrist_near_reference_and_still_places_upright(up, ref):
+def test_plan_keeps_the_place_rz_whatever_the_wrist_reference(up, ref):
+    # 놓는 rz 가 180° 바뀌면 J6 한계 때문에 반대로 크게 돈다 (11/26 실물). 놓는 rz 는 고정하고 집는 rz 를 맞춘다
     plan = plan_grasp(up, True, False, PLACE_RZ, FACE, ref_rz_deg=ref)
-    raw = grasp_rz(up, PLACE_RZ, FACE)
-    # 가까운 쪽을 골랐다 (rz 와 rz+180° 중)
-    assert angle_diff(plan.final_rz, ref) <= angle_diff(raw, ref) + 1e-9
-    assert angle_diff(plan.final_rz, ref) <= 90.0 + 1e-9
-    # 어느 쪽으로 집어도 글자는 같은 방향으로 선다 (놓는 rz 를 같이 바꿨으므로)
+    assert angle_diff(plan.place_rz, PLACE_RZ) < 1e-6
     assert angle_diff(upright_after_place(up, plan.final_rz, plan.place_rz), FACE) < 1e-6
-    # 손가락은 글자 위·아래 면을 잡는 축 그대로
     assert axis_gap(closing_axis_deg(plan.final_rz, PLACE_RZ, FACE), up % 180.0) < 1e-6
+
+
+@pytest.mark.parametrize('up_down', [True, False])
+def test_plan_options_end_with_the_flipped_grasp_as_a_fallback(up_down):
+    # 손목 한계로 못 가는 각도에서만 쓰는 대체: 반대쪽에서 집고 놓는 rz 도 180° 바꾼다
+    options = plan_options(-22.0, up_down, not up_down, PLACE_RZ, FACE, ref_rz_deg=-178.8)
+    assert len(options) == (2 if up_down else 4)
+    assert angle_diff(options[0].place_rz, PLACE_RZ) < 1e-6
+    assert angle_diff(options[-1].place_rz, PLACE_RZ + 180.0) < 1e-6
+    for plan in options:
+        assert angle_diff(upright_after_place(-22.0, plan.final_rz, plan.place_rz), FACE) < 1e-6
+        if not up_down:
+            assert angle_diff(plan.first_rz, plan.final_rz) == pytest.approx(90.0)
 
 
 def test_plan_without_reference_keeps_original_place_rz():

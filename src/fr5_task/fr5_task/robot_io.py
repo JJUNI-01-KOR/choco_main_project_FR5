@@ -104,13 +104,26 @@ class RobotIO:
             self._sim_pose = list(pose)
             self.log(f'[dry_run] {what}: IK-MoveJ P{_fmt(pose)} vel {vel}')
             return
+        joints, why = self._solve_ik(pose, ref_joints)
+        if joints is None:
+            raise RobotError(f'{what}: {why}')
+        self.movej(joints, vel, what=what)
+
+    def _solve_ik(self, pose, ref_joints):
+        """(관절값, '') 또는 (None, 이유). 로봇을 움직이지 않는다."""
         ret = self.robot.GetInverseKinRef(0, list(pose), list(ref_joints))
         if not isinstance(ret, tuple) or ret[0] != 0 or ret[1] is None:
-            raise RobotError(f'{what}: 역기구학 해가 없음: {ret}')
+            return None, f'역기구학 해가 없음: {ret}'
         joints = list(ret[1])
         if joints[2] * ref_joints[2] < 0 or abs(joints[4] - ref_joints[4]) > 45:
-            raise RobotError(f'{what}: 역기구학 해의 팔 모양이 기준과 다름 J{_fmt(joints)} → 움직이지 않음')
-        self.movej(joints, vel, what=what)
+            return None, f'역기구학 해의 팔 모양이 기준과 다름 J{_fmt(joints)} → 움직이지 않음'
+        return joints, ''
+
+    def reachable(self, pose, ref_joints):
+        """movej_to_pose 로 갈 수 있는 자세인가 (손목 J6 한계 확인용). dry_run 은 확인할 수 없어 True."""
+        if self.dry_run:
+            return True
+        return self._solve_ik(pose, ref_joints)[0] is not None
 
     def movel(self, pose, vel=None, user=0, what='MoveL'):
         """직교좌표 [x, y, z, rx, ry, rz] 로 직선 이동 (블로킹)."""
