@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'fr5_vision'))
 from fr5_task.letter_pick import (GRIP_FAILED, NEED_PUSH, NO_VISION, NOT_FOUND, OK,   # noqa: E402
                                   CalibrationMissing, LetterPick)
+from fr5_task.letter_pose import angle_diff                                      # noqa: E402
 from fr5_task.points import Points                                                   # noqa: E402
 from fr5_task.robot_io import RobotIO                                                # noqa: E402
 from fr5_vision.letter_scan import Seen                                              # noqa: E402
@@ -213,3 +214,30 @@ def test_opens_fully_on_the_plate_but_not_in_the_box(tmp_path):
     assert pick.pick({'L': 1}).ok
     opened = [int(m.group(1)) for line in lines for m in [re.search(r'gripper open: (\d+)%', line)] if m]
     assert opened == [80, 100, 100]          # 상자에서 집기, 재잡기 자리에 놓기, 거기서 다시 집기
+
+
+def test_uses_another_grasp_direction_when_the_wrist_cannot_reach(tmp_path):
+    # 재잡기 자리에서 J6 한계로 해가 없는 각도가 있다 (11/26 계산) → 큐브를 쥐기 전에 다른 방향을 고른다
+    scene = [seen('L', 0, 0, ok0=True, ok90=False)]
+    first = make(tmp_path, [scene])[0].pick({'L': 1})
+    pick, robot, pts, lines = make(tmp_path, [scene])
+    robot.reachable = lambda pose, ref: not (abs(pose[0] + 700.0) < 1e-6 and angle_diff(pose[5], first.final_rz) < 1.0)
+    res = pick.pick({'L': 1})
+    assert res.ok and angle_diff(res.final_rz, first.final_rz) == pytest.approx(180.0)
+    assert angle_diff(res.place_rz, first.place_rz) == pytest.approx(180.0)
+
+
+def test_stops_before_touching_a_cube_when_no_direction_is_reachable(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    robot.reachable = lambda pose, ref: False
+    with pytest.raises(RuntimeError, match='손목'):
+        pick.pick({'E': 1})
+    assert not any('gripper' in line for line in lines)
+
+
+def test_large_wrist_turn_over_the_box_uses_a_joint_move(tmp_path):
+    # 직선 이동은 거의 180° 돌릴 때 도는 방향이 J6 한계를 넘길 수 있다 → 접근점까지 관절 이동
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0, up=90.0)]])      # 사진에서 아래를 보는 글자
+    robot.tcp_pose = lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 90.0]                  # 스캔 때 손목 90° → 집는 rz 와 거의 180° 차이
+    assert pick.pick({'E': 1}).ok
+    assert any('위: IK-MoveJ' in line for line in lines)
