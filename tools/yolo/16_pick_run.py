@@ -8,6 +8,8 @@
   --place-at P_SLOT1_1 : 집은 뒤 그 점의 (x, y, z) 로 옮겨 글자가 정면(LETTER_UP_DEG)으로 서게 내려놓는다.
            손목 방향은 점의 rz 가 아니라 집을 때 정한 값(place_rz)을 쓴다. --place-xy X Y --place-z Z 로 좌표를 직접 줄 수도 있다.
   --word RED --digit 1 : 주문의 글자를 하나씩 집어 판 1 에 놓는다 (--need 대신. letter_arrange)
+  --push-model models/push_policy.pt : 필요한 글자가 전부 막혀 있으면(NEED_PUSH) 강화학습 밀기로 틈을 만들고 다시 집는다
+           (fr5_task/push_policy.py, 최대 PUSH_MAX 번, 못 열면 NEED_HUMAN). torch 필요. --put-back 과는 같이 못 쓴다.
   --step : 로봇이 움직이거나 그리퍼를 쓸 때마다 Enter 로 확인을 받는다 (q 를 치면 그 자리에서 중단). 첫 실물 시험에 쓴다.
   --dry  : 로봇은 움직이지 않고 어디로 어떻게 움직일지 로그로만 보여 준다. 카메라는 진짜로 쓴다.
            로봇이 지금 P_SCAN_BOX1_0 에 서 있어야 한다 (웹 화면에서 먼저 이동). 현재 TCP 를 읽기만 해서
@@ -136,6 +138,7 @@ def main():
     ap.add_argument('--place-at', default='', help='집은 큐브를 내려놓을 티칭 점 이름 (예: P_SLOT1_1)')
     ap.add_argument('--place-xy', type=float, nargs=2, metavar=('X', 'Y'), help='내려놓을 좌표 [mm] (--place-z 필요)')
     ap.add_argument('--place-z', type=float, help='내려놓을 TCP 높이 [mm] (큐브를 쥔 채 바닥에 닿은 값)')
+    ap.add_argument('--push-model', default='', help='밀기 정책 모델 (예: models/push_policy.pt). 주면 막힌 큐브를 밀어서 집는다')
     ap.add_argument('--put-back', action='store_true', help='집어서 들었다가 제자리에 내려놓는다')
     ap.add_argument('--vel', type=float, default=10.0, help='이동 속도 [%%] (기본 10)')
     ap.add_argument('--conf', type=float, default=0.4)
@@ -164,6 +167,8 @@ def main():
         if a.place_z is None:
             sys.exit('--place-xy 는 --place-z 도 같이 줘야 한다')
         dest = (a.place_xy[0], a.place_xy[1], a.place_z)
+    if a.push_model and a.put_back:
+        sys.exit('--push-model 은 --put-back 과 같이 쓸 수 없다')
     if dest and a.put_back:
         sys.exit('--put-back 과 --place-at/--place-xy 는 같이 쓸 수 없다')
 
@@ -223,15 +228,19 @@ def main():
     robot.vel_move = a.vel
     robot.vel_pick = min(a.vel, float(pts.get('vel_pick', 10)))
     pick = LetterPick(robot, pts, detect, on_target=on_target)
+    picker = pick
+    if a.push_model:                                # torch 가 필요해서 쓸 때만 불러온다
+        from fr5_task.push_policy import make_push_picker
+        picker = make_push_picker(pick, robot, pts, os.path.expanduser(a.push_model))
     try:
         if not a.dry:
             input(f'\n로봇이 움직인다 (속도 {a.vel:.0f}%). 비상 정지 버튼을 손 닿는 곳에 두고 Enter (그만두려면 Ctrl+C) ')
         robot.connect()
         if a.word:
-            res = arrange(pick, LetterPlace(robot, pts), pts, a.word, a.digit)
+            res = arrange(picker, LetterPlace(robot, pts), pts, a.word, a.digit)
             print('\n결과:', res)
             return
-        res = (pick.pick_and_put_back if a.put_back else pick.pick)(needed)
+        res = (pick.pick_and_put_back if a.put_back else picker.pick)(needed)
         print('\n결과:', res)
         if res.ok and dest is not None:
             placer = LetterPlace(robot, pts)

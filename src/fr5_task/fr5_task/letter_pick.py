@@ -69,6 +69,7 @@ class LetterPick:
         self.orient = (ref[3], ref[4])          # 손끝이 아래를 보는 자세 (rx, ry)
         self.carry_pose = None                  # 집은 뒤 로봇이 서 있는 접근 자세
         self.scan_rz = None                     # 마지막으로 찍은 스캔 자세의 TCP rz (손목이 덜 돌게 집는 방향을 고른다)
+        self.last_cands = None                  # 마지막 스캔의 Candidate 목록 (로봇 좌표)
 
     # ---------------------------------------------------------------- 스캔
     def _calibration(self):
@@ -91,8 +92,9 @@ class LetterPick:
         for s in seen:
             x, y = cam_map.to_base((s.x, s.y), tcp[:2], A, T)
             up_base = cam_map.angle_to_base(s.up, A)
+            yaw_base = cam_map.angle_to_base(s.yaw, A)     # 큐브 0° 축 base 각도 (밀기 정책이 씀)
             ud, lr = open_faces(s.up, s.yaw, s.ok0, s.ok90)
-            out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'seen': s}))
+            out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'yaw_base': yaw_base, 'seen': s}))
         return out
 
     def find(self, needed):
@@ -157,6 +159,7 @@ class LetterPick:
         retries = 0
         for attempt in range(max_retry + 1):
             cands, target = self.find(needed)
+            self.last_cands = cands             # NEED_PUSH 때 밀기 정책이 이 장면을 쓴다 (push_policy.PickWithPush)
             if cands is None:
                 return PickResult(NO_VISION, retries=retries)
             if target is None:
