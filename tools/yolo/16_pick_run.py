@@ -8,6 +8,8 @@
   --place-at P_SLOT1_1 : 집은 뒤 그 점의 (x, y, z) 로 옮겨 글자가 정면(LETTER_UP_DEG)으로 서게 내려놓는다.
            손목 방향은 점의 rz 가 아니라 집을 때 정한 값(place_rz)을 쓴다. --place-xy X Y --place-z Z 로 좌표를 직접 줄 수도 있다.
   --word RED --digit 1 : 주문의 글자를 하나씩 집어 판 1 에 놓는다 (--need 대신. letter_arrange)
+  --return : --word 와 같이 준다. 나열이 끝나면 Enter 를 기다렸다가 상자 1 을 한 번 찍어 빈 자리를 고르고,
+           판 1 의 큐브를 상자 1 로 되돌린 뒤 P_HOME 으로 간다 (권오민. letter_cycle, return_tray)
   --push-model models/push_policy.pt : 필요한 글자가 전부 막혀 있으면(NEED_PUSH) 강화학습 밀기로 틈을 만들고 다시 집는다
            (fr5_task/push_policy.py, 최대 PUSH_MAX 번, 못 열면 NEED_HUMAN). torch 필요. --put-back 과는 같이 못 쓴다.
   --step : 로봇이 움직이거나 그리퍼를 쓸 때마다 Enter 로 확인을 받는다 (q 를 치면 그 자리에서 중단). 첫 실물 시험에 쓴다.
@@ -44,11 +46,13 @@ from live_view import LiveView
 WS = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(WS, 'src', 'fr5_task'))
 from fr5_task.letter_arrange import arrange                           # noqa: E402
+from fr5_task.letter_cycle import run_cycle                           # noqa: E402
 from fr5_task.letter_layout import layout                             # noqa: E402
 from fr5_task.letter_pick import CalibrationMissing, LetterPick       # noqa: E402
 from fr5_task.letter_place import LetterPlace                         # noqa: E402
 from fr5_task.letter_select import BLOCKED, DIRECT, open_faces         # noqa: E402
 from fr5_task.points import Points                                    # noqa: E402
+from fr5_task.return_tray import ReturnTray                           # noqa: E402
 from fr5_task.robot_io import DEFAULT_IP, EStop, RobotIO              # noqa: E402
 from fr5_vision.letter_orient import load_model                       # noqa: E402
 from fr5_vision.d435 import D435                                      # noqa: E402
@@ -141,6 +145,8 @@ def main():
     ap.add_argument('--need', default='', help='필요한 글자(쉼표). 예: 2 또는 E,L,2')
     ap.add_argument('--word', default='', help='판 1 에 배열할 단어 (예: RED)')
     ap.add_argument('--digit', default='', help='배열할 숫자 (예: 1)')
+    ap.add_argument('--return', dest='do_return', action='store_true',
+                    help='--word 로 나열한 뒤 판 1 의 큐브를 상자 1 로 되돌린다')
     ap.add_argument('--dry', action='store_true', help='로봇은 움직이지 않는다')
     ap.add_argument('--step', action='store_true', help='동작마다 Enter 로 확인 (첫 실물 시험용)')
     ap.add_argument('--place-at', default='', help='집은 큐브를 내려놓을 티칭 점 이름 (예: P_SLOT1_1)')
@@ -172,6 +178,8 @@ def main():
         sys.exit('--need 와 --word 중 하나만 준다')
     if a.word and (a.put_back or a.place_at or a.place_xy):
         sys.exit('--word 는 --put-back, --place-at, --place-xy 와 같이 쓸 수 없다')
+    if a.do_return and not a.word:
+        sys.exit('--return 은 --word 와 같이 준다')
     needed = Counter(x.strip().upper() for x in a.need.split(',') if x.strip())
     if a.word:
         needed = Counter(a.word.upper() + a.digit)
@@ -256,7 +264,11 @@ def main():
             input(f'\n로봇이 움직인다 (속도 {a.vel:.0f}%). 비상 정지 버튼을 손 닿는 곳에 두고 Enter (그만두려면 Ctrl+C) ')
         robot.connect()
         if a.word:
-            res = arrange(picker, LetterPlace(robot, pts), pts, a.word, a.digit)
+            if a.do_return:
+                res = run_cycle(picker, LetterPlace(robot, pts), ReturnTray(robot, pts), pts, a.word, a.digit,
+                                scan=pick.scan)
+            else:
+                res = arrange(picker, LetterPlace(robot, pts), pts, a.word, a.digit)
             print('\n결과:', res)
             return
         res = (pick.pick_and_put_back if a.put_back else picker.pick)(needed)
