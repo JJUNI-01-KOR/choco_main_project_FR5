@@ -12,7 +12,8 @@ sys.path.insert(0, os.path.join(HERE, '..'))
 sys.path.insert(0, os.path.join(HERE, '..', '..', 'fr5_vision'))
 from fr5_task.letter_pick import (GRIP_FAILED, NEED_PUSH, NO_VISION, NOT_FOUND, OK,   # noqa: E402
                                   CalibrationMissing, LetterPick)
-from fr5_task.letter_pose import angle_diff                                      # noqa: E402
+from fr5_task import cam_map                                                         # noqa: E402
+from fr5_task.letter_pose import angle_diff, upright_after_place, wrap180            # noqa: E402
 from fr5_task.points import Points                                                   # noqa: E402
 from fr5_task.robot_io import RobotIO                                                # noqa: E402
 from fr5_vision.letter_scan import Seen                                              # noqa: E402
@@ -94,9 +95,51 @@ def test_regrasp_when_only_left_right_faces_are_open(tmp_path):
     again = [p for p in m if abs(p[0] + 700.0) < 1e-6 and abs(p[2]) < 1e-6]
     assert len(again) == 2                    # P_REORIENT 에 내려놓고, 같은 자리에서 다시 집음
     drop_rz, regrasp_rz = again[0][5], again[1][5]
-    assert drop_rz == pytest.approx(first[5], abs=0.06)           # 같은 손목 각도로 내려놓는다 (큐브 방향 유지)
-    assert abs(((regrasp_rz - drop_rz + 180) % 360) - 180) == pytest.approx(90.0, abs=0.2)   # 다시 잡을 때는 90° 돌려서
+    assert angle_diff(regrasp_rz, drop_rz) == pytest.approx(90.0, abs=0.2)   # 다시 잡을 때는 90° 돌려서
     assert res.final_rz == pytest.approx(regrasp_rz, abs=0.06)
+
+
+def spot_and_first(lines, pts):
+    """(상자에서 처음 집은 자세, 재잡기 자리에 내려놓은 자세, 거기서 다시 집은 자세)."""
+    m = moves(lines)
+    first = [p for p in m if abs(p[2] - float(pts['Z_TRAY_PICK'])) < 0.06 and abs(p[0] + 10.0) < 0.06][0]
+    drop, again = [p for p in m if abs(p[0] + 700.0) < 1e-6 and abs(p[2]) < 1e-6]
+    return first, drop, again
+
+
+@pytest.mark.parametrize('up', [-90.0, -60.0, 10.0, 90.0, 137.0, 180.0])
+def test_regrasp_sets_the_cube_down_square_and_splits_the_turn(tmp_path, up):
+    # 재잡기 자리에는 반듯하게 놓고(글자 방향은 상관없음), 돌릴 각은 두 운반 구간에 나눠 한 번에 90° 를 넘지 않는다
+    scene = [seen('L', 10.0, 20.0, up=up, yaw=up + 90.0, ok0=True, ok90=False)]
+    pick, robot, pts, lines = make(tmp_path, [scene])
+    res = pick.pick({'L': 1})
+    assert res.ok and res.regrasped
+    first, drop, again = spot_and_first(lines, pts)
+    face = float(pts['LETTER_UP_DEG'])
+    up_base = cam_map.angle_to_base(up, [[-1.0, 0.0], [0.0, 1.0]])
+    placed_up = upright_after_place(up_base, first[5], drop[5])
+    off = (placed_up - face) % 90.0
+    assert min(off, 90.0 - off) < 0.2                                        # 반듯함
+    assert angle_diff(drop[5], first[5]) <= 90.2                             # 상자 → 재잡기 자리
+    assert angle_diff(res.place_rz, again[5]) <= 90.2                        # 재잡기 자리 → 글자 자리
+    assert angle_diff(upright_after_place(placed_up, again[5], res.place_rz), face) < 0.2    # 마지막엔 정면
+
+
+def test_regrasp_turn_is_judged_by_the_joints_not_the_angle_alone(tmp_path):
+    # 각도 차이가 작아도 J6 한계 때문에 반대로 크게 도는 자리가 있다 → IK 관절값으로 고른다
+    scene = [seen('L', 10.0, 20.0, up=10.0, yaw=100.0, ok0=True, ok90=False)]
+    pick, robot, pts, lines = make(tmp_path, [scene])
+    assert pick.pick({'L': 1}).ok
+    usual = spot_and_first(lines, pts)[1][5]
+
+    def ik(pose, ref):
+        long_way = 300.0 if abs(pose[0] + 700.0) < 1e-6 and angle_diff(pose[5], usual) < 1.0 else 0.0
+        return [0.0, 0.0, 0.0, 0.0, 0.0, wrap180(90.0 - pose[5]) + long_way]
+
+    pick, robot, pts, lines = make(tmp_path, [scene])
+    robot.ik = ik
+    assert pick.pick({'L': 1}).ok
+    assert angle_diff(spot_and_first(lines, pts)[1][5], usual) > 45.0
 
 
 def test_prefers_direct_over_regrasp(tmp_path):
@@ -217,14 +260,25 @@ def test_opens_fully_on_the_plate_but_not_in_the_box(tmp_path):
 
 
 def test_uses_another_grasp_direction_when_the_wrist_cannot_reach(tmp_path):
-    # 재잡기 자리에서 J6 한계로 해가 없는 각도가 있다 (11/26 계산) → 큐브를 쥐기 전에 다른 방향을 고른다
-    scene = [seen('L', 0, 0, ok0=True, ok90=False)]
-    first = make(tmp_path, [scene])[0].pick({'L': 1})
+    # J6 한계로 해가 없는 각도가 있다 (11/26 계산) → 큐브를 쥐기 전에 다른 방향을 고른다
+    scene = [seen('E', 0, 0)]
+    first = make(tmp_path, [scene])[0].pick({'E': 1})
     pick, robot, pts, lines = make(tmp_path, [scene])
-    robot.reachable = lambda pose, ref: not (abs(pose[0] + 700.0) < 1e-6 and angle_diff(pose[5], first.final_rz) < 1.0)
-    res = pick.pick({'L': 1})
+    robot.reachable = lambda pose, ref: angle_diff(pose[5], first.final_rz) >= 1.0
+    res = pick.pick({'E': 1})
     assert res.ok and angle_diff(res.final_rz, first.final_rz) == pytest.approx(180.0)
     assert angle_diff(res.place_rz, first.place_rz) == pytest.approx(180.0)
+
+
+def test_checks_the_wrist_angles_it_will_actually_use_at_the_spot(tmp_path):
+    scene = [seen('L', 10.0, 20.0, up=-60.0, yaw=30.0, ok0=True, ok90=False)]
+    pick, robot, pts, lines = make(tmp_path, [scene])
+    asked = []
+    robot.reachable = lambda pose, ref: asked.append(list(pose)) or True
+    assert pick.pick({'L': 1}).ok
+    checked = {round(p[5], 1) for p in asked if abs(p[0] + 700.0) < 1e-6}
+    used = {round(p[5], 1) for p in moves(lines) if abs(p[0] + 700.0) < 1e-6}
+    assert used <= checked
 
 
 def test_stops_before_touching_a_cube_when_no_direction_is_reachable(tmp_path):

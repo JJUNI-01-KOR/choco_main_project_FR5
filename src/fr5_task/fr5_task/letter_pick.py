@@ -19,8 +19,9 @@ from collections import Counter
 from dataclasses import dataclass
 
 from . import cam_map
+from .letter_layout import plate_to_base
 from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
-from .letter_pose import angle_diff, check_fingers_across_row, plan_options
+from .letter_pose import angle_diff, check_fingers_across_row, plan_options, spot_variants
 from .letter_select import BLOCKED, Candidate, choose, open_faces
 from .robot_io import offset_pose
 
@@ -152,14 +153,14 @@ class LetterPick:
         if not self._grasp(pick.x, pick.y, float(self.pts['Z_TRAY_PICK']), plan.first_rz, '좌·우 면으로'):
             return False
         # 상자 → 재잡기 자리(판 위)는 멀어서 직선 이동이 관절 한계에 걸린다 → 판에 놓을 때와 같은 이동을 쓴다.
-        # 같은 손목 각도로 내려놓으면 큐브 방향이 그대로다 → 다시 잡는 각도는 plan.final_rz
+        # 옮기며 손목을 plan.spot_rz 로 돌려 내려놓으면 큐브가 반듯해진다 → 다시 잡는 각도는 plan.last_rz
         self.log(f'재잡기: P_REORIENT 에 잠깐 내려놓음 ({sx:.1f}, {sy:.1f}, z {sz:.1f})')
-        LetterPlace(self.robot, self.pts, log=self.log).place(sx, sy, sz, plan.first_rz, here=self.carry_pose)
+        LetterPlace(self.robot, self.pts, log=self.log).place(sx, sy, sz, plan.spot_rz, here=self.carry_pose)
         # 손목은 큐브에서 먼 높이에서 돌린다
         travel_z = float(self.pts.get('PLACE_TRAVEL_Z', TRAVEL_Z_DEFAULT))
-        self.robot.movej_to_pose(self._pose(sx, sy, travel_z, plan.final_rz), self.pts.joints('P_SCAN_PLATE1'),
+        self.robot.movej_to_pose(self._pose(sx, sy, travel_z, plan.last_rz), self.pts.joints('P_SCAN_PLATE1'),
                                  vel=self.pts.get('VEL_CARRY'), what='재잡기: 손목 돌리기')
-        if not self._grasp(sx, sy, sz, plan.final_rz, '위·아래 면으로 다시', open_key='PLATE_OPEN_PCT'):
+        if not self._grasp(sx, sy, sz, plan.last_rz, '위·아래 면으로 다시', open_key='PLATE_OPEN_PCT'):
             # 큐브가 그 자리에 남아 있어 다시 스캔해 계속하면 다음 큐브를 그 위에 내려놓게 된다
             raise RuntimeError('P_REORIENT 에서 다시 집지 못함 → 중단. 그 자리의 큐브를 치운 뒤 다시 실행한다')
         return True
@@ -174,20 +175,55 @@ class LetterPick:
             travel_z = float(self.pts.get('PLACE_TRAVEL_Z', TRAVEL_Z_DEFAULT))
             plate = self.pts.joints('P_SCAN_PLATE1')
             checks += [(self._pose(sx, sy, z, rz), plate)
-                       for z in (travel_z, sz) for rz in (plan.first_rz, plan.final_rz)]
+                       for z in (travel_z, sz) for rz in (plan.spot_rz, plan.last_rz)]
         return all(self.robot.reachable(pose, ref) for pose, ref in checks)
 
+    def _turn(self, pose_a, ref_a, pose_b, ref_b):
+        """a → b 로 관절 이동할 때 큐브가 실제로 도는 각 [deg].
+
+        J1·J6 이 도는 만큼이라 J6 한계 때문에 반대로 도는 경우가 그대로 나온다 (180° 를 넘을 수 있다).
+        dry_run 은 IK 가 없어 두 손목 각의 차이로 본다.
+        """
+        a, b = self.robot.ik(pose_a, ref_a), self.robot.ik(pose_b, ref_b)
+        if a is None or b is None:
+            return angle_diff(pose_a[5], pose_b[5])
+        return abs((b[0] - a[0]) - (b[5] - a[5]))
+
+    def _regrasp_cost(self, plan, target):
+        """(두 운반 구간 중 큰 회전, 합). 글자 자리는 글자 줄 가운데로 본다 (자리마다 몇 도 차이)."""
+        box, plate = self.pts.joints('P_SCAN_BOX1_0'), self.pts.joints('P_SCAN_PLATE1')
+        high = float(self.pts.get('PLACE_TRAVEL_Z', TRAVEL_Z_DEFAULT))
+        sx, sy = self.pts.pose('P_REORIENT')[:2]
+        rx, ry = plate_to_base(self.pts, *self.pts['LETTER_ROW_PLATE_XY'])
+        to_spot = self._turn(self._pose(target.x, target.y, high, plan.first_rz), box,
+                             self._pose(sx, sy, high, plan.spot_rz), plate)
+        to_slot = self._turn(self._pose(sx, sy, high, plan.last_rz), plate,
+                             self._pose(rx, ry, high, plan.place_rz), plate)
+        return round(max(to_spot, to_slot)), round(to_spot + to_slot)
+
     def _choose_plan(self, target):
-        """좋은 순서의 계획 중 손목이 갈 수 있는 첫째. 큐브를 건드리기 전에 정한다."""
+        """손목이 갈 수 있는 계획 하나. 큐브를 건드리기 전에 정한다.
+
+        놓는 rz 가 PLACE_RZ_DEG 인 계획에서 먼저 찾고, 없을 때만 180° 바꾼 대체를 본다 (plan_options).
+        재잡기는 그 안에서 큐브를 든 채 한 번에 도는 각이 가장 작은 것을 고른다.
+        """
         info = target.ref
         options = plan_options(info['up_base'], target.open_up_down, target.open_left_right,
                                float(self.pts['PLACE_RZ_DEG']), float(self.pts['LETTER_UP_DEG']),
                                ref_rz_deg=self.scan_rz)
-        for i, plan in enumerate(options):
-            if self._reachable(plan, target):
-                if i:
-                    self.log(f'{target.label}: 손목 한계 때문에 {i + 1}번째 방향으로 집는다')
-                return plan
+        spot = self.pts.get('P_REORIENT') is not None
+        for place_rz in dict.fromkeys(p.place_rz for p in options):
+            group = [p for p in options if p.place_rz == place_rz]
+            if group[0].regrasp:
+                group = [v for p in group for v in spot_variants(p)]
+            usable = [p for p in group if self._reachable(p, target)]
+            if not usable:
+                continue
+            if place_rz != options[0].place_rz:
+                self.log(f'{target.label}: 손목 한계 때문에 반대 방향으로 집는다')
+            if usable[0].regrasp and spot:          # 재잡기 자리가 없으면 _reorient 가 알려 준다
+                return min(usable, key=lambda p: self._regrasp_cost(p, target))
+            return usable[0]
         raise RuntimeError(f'{target.label}: 손목 한계 때문에 집을 수 있는 방향이 없음 → 중단. 큐브를 조금 돌려 놓고 다시 실행한다')
 
     def pick(self, needed):
@@ -209,8 +245,8 @@ class LetterPick:
             info = target.ref
             plan = self._choose_plan(target)
             self.log(f'{target.label} 집기 ({target.kind}): ({target.x:.1f}, {target.y:.1f}), 글자 위쪽 base '
-                     f'{info["up_base"]:.0f}°, 손목 {plan.final_rz:.1f}° (스캔 때 {self.scan_rz:.1f}°)'
-                     + (f' (먼저 {plan.first_rz:.1f}°)' if plan.regrasp else '')
+                     f'{info["up_base"]:.0f}°, 손목 {plan.last_rz:.1f}° (스캔 때 {self.scan_rz:.1f}°)'
+                     + (f' (먼저 {plan.first_rz:.1f}°, 재잡기 자리 {plan.spot_rz:.1f}°)' if plan.regrasp else '')
                      + f', 판에 놓을 때 rz {plan.place_rz:.1f}°')
             if self.on_target is not None:
                 self.on_target(target, plan)
@@ -219,7 +255,7 @@ class LetterPick:
             else:
                 ok = self._grasp(target.x, target.y, float(self.pts['Z_TRAY_PICK']), plan.final_rz, target.label)
             if ok:
-                return PickResult(OK, target.label, target.kind, target.x, target.y, plan.final_rz,
+                return PickResult(OK, target.label, target.kind, target.x, target.y, plan.last_rz,
                                   plan.place_rz, plan.regrasp, retries, time.monotonic() - t0)
             retries += 1
             self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1}) → 다시 스캔')
