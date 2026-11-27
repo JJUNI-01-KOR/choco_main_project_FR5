@@ -125,6 +125,12 @@ class RobotIO:
             return True
         return self._solve_ik(pose, ref_joints)[0] is not None
 
+    def ik(self, pose, ref_joints):
+        """pose 의 관절값 [j1..j6]. 해가 없거나 dry_run 이면 None. 로봇을 움직이지 않는다."""
+        if self.dry_run:
+            return None
+        return self._solve_ik(pose, ref_joints)[0]
+
     def movel(self, pose, vel=None, user=0, what='MoveL'):
         """직교좌표 [x, y, z, rx, ry, rz] 로 직선 이동 (블로킹)."""
         self._guard()
