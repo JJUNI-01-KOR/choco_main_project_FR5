@@ -11,12 +11,15 @@
 #                                     (label, x, y, z, yaw 는 카메라 기준, grip_ok_0, grip_ok_90)
 #   stack(layer)                    : 쥐고 있는 큐브를 탑의 layer 층에 놓는다 (없으면 그 자리에서 놓지 않고 끝)
 #
-# 아직 없는 것: 밀기(막힌 큐브는 세기만 하고 집지 않는다, 김예은 파트), 접근 높이에서 다시 찍는 보정.
+# 밀기 (11/27): pusher 를 주면 주문 색이 전부 막혀 있을 때 밀고 다시 스캔해서 집는다 (supply_push.py, 최대 PUSH_MAX 번).
+#               안 주면 막힌 큐브는 세기만 하고 집지 않는다.
+# 아직 없는 것: 접근 높이에서 다시 찍는 보정.
 import math
 import time
 from dataclasses import dataclass, field
 
 from . import cam_map
+from .return_tray import speed
 from .robot_io import offset_pose
 
 OK = 'OK'
@@ -24,16 +27,21 @@ GRIP_FAILED = 'GRIP_FAILED'     # 다시 스캔해 가며 재시도했지만 못
 NO_VISION = 'NO_VISION'         # 카메라에서 답이 없음
 
 SCAN_POINTS = ['P_SCAN_BOX2_0', 'P_SCAN_BOX2_1', 'P_SCAN_BOX2_2']
+# 상자 2 테두리: 모서리 큐브 중심(BOX2_CORNER_CUBES) 범위에서 이만큼 [mm] 밖까지를 상자 안으로 본다.
+# 벽에 붙은 큐브가 측정 오차로 빠지지 않게 하는 여유다. 상자 1 의 큐브는 120 mm 넘게 떨어져 있어 걸러진다.
+BOX_EDGE_TOL_MM = 15.0
 SETTLE_S = 0.5                  # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
 
 
 # 로봇 좌표로 바꾼 큐브 하나. turns 는 잡을 수 있는 축마다 손목을 돌릴 각도 [deg] (작은 것부터).
+# yaw 는 큐브 0° 축이 base 에서 향하는 각도 [deg] (밀기 정책이 쓴다).
 @dataclass
 class Target:
     label: str
     x: float
     y: float
     turns: list = field(default_factory=list)
+    yaw: float = 0.0
 
     @property
     def graspable(self):
@@ -48,6 +56,7 @@ class Result:
     found: int = 0                  # 처음 스캔에서 센 주문 색 큐브 수 (막힌 것 포함)
     blocked: int = 0                # 마지막 스캔에서 막혀서 못 집은 주문 색 큐브 수
     retries: int = 0
+    pushes: int = 0                 # 막힌 큐브를 열려고 민 횟수
     pick_history: list = field(default_factory=list)    # 집은 자리 (x, y). 회수 때 놓을 자리다
     duration_s: float = 0.0
 
@@ -73,7 +82,15 @@ def to_target(cube, tcp_xy, A, T, grip_axis, turn_sign):
         if ok:
             side = cam_map.angle_to_base(cube.yaw + axis, A)    # 이 축이 base 에서 향하는 방향
             turns.append(turn_sign * wrap180(side - grip_axis))
-    return Target(cube.label, x, y, sorted(turns, key=abs))
+    return Target(cube.label, x, y, sorted(turns, key=abs), yaw=cam_map.angle_to_base(cube.yaw, A))
+
+
+# (x, y) 가 상자 안인가. corners: 모서리 큐브 중심 네 점 (BOX2_CORNER_CUBES). 값이 없으면 걸러낼 기준이 없어 True.
+def inside_box(x, y, corners, tol=BOX_EDGE_TOL_MM):
+    if not corners:
+        return True
+    xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+    return min(xs) - tol <= x <= max(xs) + tol and min(ys) - tol <= y <= max(ys) + tol
 
 
 # 여러 스캔 자세에서 본 큐브를 합친다. 같은 색이고 dedup_mm 안이면 같은 큐브로 보고,
@@ -104,25 +121,41 @@ def choose(targets, color):
 
 
 class Supply:
-    def __init__(self, robot, points, detect, stack=None, log=print):
+    # pusher: 막힌 큐브를 미는 것 (supply_push.SupplyPush). push(targets, color, pushes, ref_rz) -> 밀었는지
+    def __init__(self, robot, points, detect, stack=None, log=print, pusher=None):
         self.robot = robot
         self.pts = points
         self.detect = detect
         self.stack = stack
         self.log = log
+        self.pusher = pusher
+        self.scan_rz = None     # 마지막으로 찍은 스캔 자세의 TCP rz (밀 때 손목이 덜 도는 쪽을 고른다)
+        # 상자 2 테두리 밖의 큐브를 뺄지. dry_run 은 로봇 위치가 가짜(0, 0)라 좌표가 뜻이 없어서 끈다
+        self.box_filter = not robot.dry_run
+
+    # 구간 속도 [%]. 모드 1 의 속도표(VEL_*)를 같이 쓴다 (return_tray.speed).
+    def _v(self, key, slow=False):
+        return speed(self.robot, self.pts, key, slow)
 
     # 한 스캔 자세에서 찍어 Target 목록을 만든다. 카메라에서 답이 없으면 None.
+    # 상자 2 테두리 밖에서 보인 큐브(화면 가장자리에 걸린 상자 1 의 큐브 등)는 뺀다 (11/27 실물: 상자 1 의 큐브를 집으러 감).
     def scan(self, point='P_SCAN_BOX2_0'):
-        self.robot.move_point(point)
+        self.robot.move_point(point, vel=self._v('VEL_RETURN'))
         time.sleep(0 if self.robot.dry_run else SETTLE_S)
         tcp = self.robot.tcp_pose()
+        self.scan_rz = tcp[5]
         cubes = self.detect()
         if cubes is None:
             return None
         A, T = self.pts['BOX2_CAM_A'], self.pts['BOX2_CAM_T']
         axis = float(self.pts['GRIP_AXIS_DEG'])
         sign = float(self.pts['GRIP_TURN_SIGN'])
-        return [to_target(c, tcp[:2], A, T, axis, sign) for c in cubes]
+        targets = [to_target(c, tcp[:2], A, T, axis, sign) for c in cubes]
+        corners = self.pts.get('BOX2_CORNER_CUBES') if self.box_filter else None
+        inside = [t for t in targets if inside_box(t.x, t.y, corners)]
+        if len(inside) < len(targets):
+            self.log(f'[상자 2] 상자 밖의 큐브 {len(targets) - len(inside)}개는 무시함')
+        return inside
 
     # 주문 색 큐브를 찾는다. 첫 자세에서 잡을 수 있는 것이 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN 회).
     # 반환: (Target 목록, 다시 본 횟수). 카메라에서 답이 없으면 (None, 횟수).
@@ -158,30 +191,46 @@ class Supply:
         return result
 
     # 큐브 하나를 찾아 집어서 넘긴다. 반환: 넘겼는지. 오류면 result.status 를 바꾼다.
+    # 주문 색이 보이는데 전부 막혀 있으면: pusher 가 있을 때 한 번 밀고 다시 스캔한다 (큐브 하나당 최대 PUSH_MAX 번).
     def _supply_one(self, color, layer, result, first, total):
         max_retry = int(self.pts.get('MAX_GRIP_RETRY', 2))
-        for attempt in range(max_retry + 1):
+        max_push = int(self.pts.get('PUSH_MAX', 3))
+        attempt = pushes = 0
+        counted = False
+        while attempt <= max_retry:
             targets, _ = self.find(color)
             if targets is None:
                 self.log('카메라에서 답이 없음')
                 result.status = NO_VISION
                 return False
             mine = [t for t in targets if t.label == color]
-            if first and attempt == 0:      # M2_COUNT: 처음 한 번, 막힌 것까지 센다
+            if first and not counted:       # M2_COUNT: 처음 한 번, 막힌 것까지 센다
+                counted = True
                 result.found = len(mine)
                 self.log(f'[상자 2] {color} 큐브 {len(mine)}개 (주문 {total}개)')
             result.blocked = sum(1 for t in mine if not t.graspable)
             target = choose(targets, color)
             if target is None:
-                if mine:
+                if not mine:
+                    return False
+                if self.pusher is None:
                     self.log(f'[상자 2] {color} {len(mine)}개가 막혀 있어 집지 못함 (밀기 필요)')
-                return False
+                    return False
+                if pushes >= max_push:
+                    self.log(f'[상자 2] {color} {len(mine)}개가 {pushes}번 밀어도 열리지 않음 → 집지 못함')
+                    return False
+                if not self.pusher.push(targets, color, pushes, self.scan_rz):
+                    return False
+                pushes += 1
+                result.pushes += 1
+                continue                    # 밀었으니 다시 스캔한다
             if self._pick(target):
                 result.pick_history.append((target.x, target.y))
                 self._hand_over(layer)
                 return True
             result.retries += 1
-            self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1}) → 다시 스캔')
+            attempt += 1
+            self.log(f'파지 실패 ({attempt}/{max_retry + 1}) → 다시 스캔')
         result.status = GRIP_FAILED
         return False
 
@@ -199,10 +248,10 @@ class Supply:
         above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
         self.log(f'{target.label} 집기: ({target.x:.1f}, {target.y:.1f}), 손목 {turn:+.1f}°')
         self.robot.open()
-        self.robot.movel(above, what='상자 2 집을 자리 위')
-        self.robot.movel(pick, vel=self.robot.vel_pick, what='상자 2 집기')
+        self.robot.movel(above, vel=self._v('VEL_APPROACH'), what='상자 2 집을 자리 위')
+        self.robot.movel(pick, vel=self._v('VEL_PICK_DOWN', slow=True), what='상자 2 집기')
         self.robot.close_grip()
-        self.robot.movel(above, vel=self.robot.vel_pick, what='상자 2 집을 자리 위 (들기)')
+        self.robot.movel(above, vel=self._v('VEL_LIFT', slow=True), what='상자 2 집을 자리 위 (들기)')
         if self.robot.grip_ok():
             return True
         self.robot.open()
@@ -214,7 +263,7 @@ class Supply:
         carry_z = float(self.pts['Z_TRAY_PICK']) + float(self.pts.get('CARRY_OFFSET', 150.0))
         if any(here):                       # dry_run 처음에는 현재 자세가 비어 있다
             here[2] = carry_z
-            self.robot.movel(here, what='상자 2 위로')
-        self.robot.movel(self.pts.pose('P_STACK2_PICKUP'), what='P_STACK2_PICKUP (큐브 쥔 채)')
+            self.robot.movel(here, vel=self._v('VEL_LIFT', slow=True), what='상자 2 위로')
+        self.robot.movel(self.pts.pose('P_STACK2_PICKUP'), vel=self._v('VEL_CARRY'), what='P_STACK2_PICKUP (큐브 쥔 채)')
         if self.stack is not None:
             self.stack(layer)

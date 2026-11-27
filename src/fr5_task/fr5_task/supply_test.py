@@ -7,14 +7,23 @@
 #   ros2 run fr5_vision vision_node
 #   # 처음에는 집었다가 그 자리에 다시 내려놓기만 한다 (탑으로 가지 않음)
 #   ros2 run fr5_task supply_test --ros-args -p color:=yellow -p count:=1 -p pick_only:=true -p vel_move:=10.0
+#   # 상자 2 안에서 옮기기: 하나 집고 → 쥔 채 상자 2 를 다시 찍어 → 빈 곳 가운데에 놓는다 (판 2 로 가지 않음)
+#   # color:=any 면 잡을 수 있는 큐브 중 아무거나 (주변이 가장 트인 것)
+#   ros2 run fr5_task supply_test --ros-args -p color:=any -p relocate:=true -p vel_move:=10.0
 #   # 집어서 탑에 쌓기
 #   ros2 run fr5_task supply_test --ros-args -p color:=yellow -p count:=2
+#   # 한 바퀴: 쌓은 뒤 Enter 를 받고 상자 2 를 찍어 빈 곳에 되돌린 다음 P_HOME 으로 (stack_cycle)
+#   ros2 run fr5_task supply_test --ros-args -p color:=yellow -p count:=2 -p cycle:=true -p vel_move:=10.0
+#   # 막힌 큐브를 밀어서 집기 (김예은의 밀기 정책을 상자 2 에 씀, supply_push.py). torch 가 필요해서 가상환경 파이썬으로 실행한다
+#   ~/venvs/choco_yolo/bin/python -m fr5_task.supply_test --ros-args -p color:=yellow -p count:=1 -p cycle:=true \
+#       -p push_model:=$HOME/choco_ws/models/push_policy.pt -p vel_move:=10.0
 #
 # 큐브가 모자라면 모자란 개수를 로그로 알려 주고 끝낸다 (그만큼 벨트에서 받는 것은 김찬중 파트).
 # 집은 자리는 records/pick_history.json 에 남긴다. 회수(return_test)가 그 자리에 되돌려 놓을 때 쓴다.
 # 결과는 records/날짜.csv 에 한 줄 남긴다 (state 는 M2_PICK).
 import csv
 import json
+import math
 import os
 import threading
 import time
@@ -30,7 +39,9 @@ from fr5_interfaces.srv import DetectCubes
 
 from .conv_arrange import ConvArrange
 from .points import Points
+from .return_tray import ReturnTray
 from .robot_io import DEFAULT_IP, EStop, RobotError, RobotIO, offset_pose
+from .stack_cycle import run_stack_cycle
 from .supply import Supply
 
 HISTORY_FILE = os.path.join('records', 'pick_history.json')
@@ -43,6 +54,9 @@ class SupplyTest(Node):
         self.declare_parameter('count', 1)              # 주문 개수 (층 수, 1~3)
         self.declare_parameter('first_layer', 1)        # 첫 큐브를 놓을 층 (탑이 비어 있으면 1)
         self.declare_parameter('pick_only', False)      # true 면 집었다가 그 자리에 다시 내려놓는다
+        self.declare_parameter('relocate', False)       # true 면 집은 뒤 상자 2 를 다시 찍어 빈 곳에 옮겨 놓는다 (판 2 로 안 감)
+        self.declare_parameter('push_model', '')        # 밀기 정책 모델 경로. 주면 막힌 큐브를 밀어서 집는다 (torch 필요)
+        self.declare_parameter('cycle', False)          # true 면 쌓은 뒤 상자 2 로 회수까지 한다 (pick_only 와 같이 못 씀)
         self.declare_parameter('dry_run', False)        # true 면 로봇 없이 로그만, 카메라도 가짜
         self.declare_parameter('vel_move', 0.0)         # 0 이면 points.yaml 의 값
         self.declare_parameter('ip', DEFAULT_IP)
@@ -98,13 +112,19 @@ def run(node):
     vel_move = node.get_parameter('vel_move').value
     if vel_move > 0:
         robot.vel_move = float(vel_move)
+        robot.vel_cap = float(vel_move)     # 구간별 속도(VEL_*)도 이 값을 넘지 않게 한다 (return_tray.speed)
     node.robot = robot
     robot.connect()
 
     # 쌓기는 김찬중 파트의 함수를 그대로 부른다 (설계서 9.2). 벨트는 쓰지 않는다
     arrange = ConvArrange(robot, pts, wait_arrived=lambda timeout: False, log=log)
+    pusher = None
+    push_model = node.get_parameter('push_model').value
+    if push_model:
+        from .supply_push import SupplyPush     # torch 를 불러오므로 밀기를 켤 때만
+        pusher = SupplyPush(robot, pts, os.path.expanduser(push_model), log=log)
     supply = Supply(robot, pts, detect=fake_detect(color) if dry_run else node.detect,
-                    stack=None if pick_only else arrange._place_on_stack, log=log)
+                    stack=None if pick_only else arrange._place_on_stack, log=log, pusher=pusher)
     if dry_run and pts.get('BOX2_CAM_A') is None:
         log('[dry_run] 카메라 변환값이 아직 없어 시험용 값으로 돌린다')
         pts._flat.update(BOX2_CAM_A=[[0.0, -1.0], [-1.0, 0.0]], BOX2_CAM_T=[0.0, 0.0],
@@ -120,18 +140,71 @@ def run(node):
     if pick_only:
         supply._hand_over = put_back
 
-    log(f'공급 시작: {color} {count}개, 이동 속도 {robot.vel_move:.0f}%' + (' (집었다 놓기만)' if pick_only else ''))
-    result = supply.supply([color] * count, first_layer=node.get_parameter('first_layer').value)
+    # relocate: 집은 큐브를 쥔 채 상자 2 를 다시 찍어 빈 곳 가운데에 놓는다. 놓을 곳을 못 정하면 집었던 자리에 도로 놓는다
+    relocate = node.get_parameter('relocate').value
+    tray = ReturnTray(robot, pts, log=log)
+
+    def move_in_box(layer):
+        here = robot.tcp_pose()                     # 집은 자리 위 (큐브를 쥔 채)
+
+        def look():
+            cubes = supply.scan('P_SCAN_BOX2_0')
+            if cubes is None:
+                return None
+            log(f'상자 2 에 큐브 {len(cubes)}개가 보임 (큐브를 쥔 채 찍음)')
+            return [(c.x, c.y) for c in cubes]
+        status = tray.drop_held_in_box2(look, back=here[:2])
+        if status != 'OK':
+            log(f'놓을 자리를 정하지 못함 ({status}) → 집었던 자리에 도로 놓는다')
+            robot.movel(here, what='집었던 자리 위')
+            put_back(layer)
+    if relocate:
+        if pick_only or node.get_parameter('cycle').value:
+            raise ValueError('relocate 는 pick_only, cycle 과 같이 쓸 수 없다')
+        supply._hand_over = move_in_box
+
+    # color:=any : 한 번 찍어서 잡을 수 있는 큐브 중 주변이 가장 트인 것의 색을 주문 색으로 삼는다
+    if color == 'any':
+        seen = supply.scan('P_SCAN_BOX2_0')
+        free = [t for t in (seen or []) if t.graspable]
+        if not free:
+            log('잡을 수 있는 큐브가 보이지 않음 (전부 막혔거나 카메라 답 없음)')
+            return
+        gap = lambda t: min((math.hypot(o.x - t.x, o.y - t.y) for o in seen if o is not t), default=1e9)   # noqa: E731
+        color = max(free, key=gap).label
+        log(f'color:=any → {color} 을(를) 집는다')
+
+    first_layer = node.get_parameter('first_layer').value
+    cycle = None
+    if node.get_parameter('cycle').value:
+        if pick_only:
+            raise ValueError('cycle 과 pick_only 는 같이 쓸 수 없다')
+        log(f'한 바퀴 시작: {color} {count}개 쌓고 회수, 이동 속도 {robot.vel_move:.0f}%')
+        cycle = run_stack_cycle(supply, ReturnTray(robot, pts, log=log), [color] * count,
+                                first_layer=first_layer, log=log)
+        result = cycle.supplied
+    else:
+        log(f'공급 시작: {color} {count}개, 이동 속도 {robot.vel_move:.0f}%' + (' (집었다 놓기만)' if pick_only else ''))
+        result = supply.supply([color] * count, first_layer=first_layer)
     write_log(color, count, result)
-    if not pick_only and result.pick_history:
+    # 집은 자리 기록은 실제로 탑에 쌓았을 때만 남긴다 (옮겨 놓았거나 dry_run 이면 회수가 쓸 수 없는 값이다)
+    if not pick_only and not relocate and not dry_run and result.pick_history:
         os.makedirs('records', exist_ok=True)
         with open(HISTORY_FILE, 'w') as f:
             json.dump(result.pick_history, f)
     if result.ok:
-        log(f'공급 끝: {result.placed}개 넘김, 모자란 개수 {result.shortage}, 다시 잡기 {result.retries}회, '
+        log(f'공급 끝: {result.placed}개 넘김, 모자란 개수 {result.shortage}, 밀기 {result.pushes}회, 다시 잡기 {result.retries}회, '
             f'{result.duration_s:.1f}초')
     else:
         log(f'공급 중단: {result.status}, 넘긴 개수 {result.placed}, 다시 잡기 {result.retries}회')
+    if cycle is not None:
+        back = cycle.returned
+        if back is None:
+            log(f'회수하지 않음: {cycle.note}')
+        elif back.ok:
+            log(f'회수 끝: {back.returned} 순서로 {back.duration_s:.1f}초, 다시 잡기 {back.retries}회')
+        else:
+            log(f'회수 중단: {back.status}, 되돌린 것 {back.returned}')
 
 
 # records/날짜.csv 에 결과 한 줄을 남긴다 (stack_test 와 같은 열).
@@ -183,3 +256,7 @@ def main():
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
