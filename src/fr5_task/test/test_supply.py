@@ -7,10 +7,11 @@ from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
+from fr5_task import cam_map                                                # noqa: E402
 from fr5_task.points import Points                                          # noqa: E402
 from fr5_task.robot_io import RobotIO                                       # noqa: E402
 from fr5_task.supply import (GRIP_FAILED, NO_VISION, OK, Supply, Target,    # noqa: E402
-                             choose, merge_targets, to_target, wrap180)
+                             choose, inside_box, merge_targets, to_target, wrap180)
 
 POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
 # 시험용 변환: 카메라 x → base -y, 카메라 y → base -x (좌우가 뒤집힌 경우)
@@ -148,3 +149,93 @@ def test_no_vision_is_an_error(tmp_path):
     supply, _, _, _ = make(tmp_path, [None])
     result = supply.supply(['red'])
     assert result.status == NO_VISION and result.placed == 0
+
+
+# 밀기를 흉내 낸다: 부를 때마다 기록하고 정해 둔 답을 돌려준다.
+class FakePusher:
+    def __init__(self, answers=(True,)):
+        self.calls, self.answers = [], list(answers)
+
+    def push(self, targets, color, pushes, ref_rz=None):
+        self.calls.append((color, pushes, len(targets), ref_rz))
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+# pusher 를 붙인 Supply 를 만든다 (make 와 같고 pusher 만 더한다).
+def make_with_pusher(tmp_path, scenes, pusher):
+    supply, robot, pts, lines = make(tmp_path, scenes, stack=lambda layer: None)
+    supply.pusher = pusher
+    return supply, robot, pts, lines
+
+
+# 주문 색이 전부 막혀 있으면 밀고, 다시 스캔해서 열린 큐브를 집는다.
+def test_blocked_cube_is_pushed_then_picked(tmp_path):
+    blocked = cube('yellow', 0.0, 0.0, ok0=False, ok90=False)
+    opened = cube('yellow', 5.0, 0.0)
+    pusher = FakePusher()
+    # 스캔 자세 3곳에서 다 막혀 보인 뒤 밀고, 다음 스캔에서 열린다
+    supply, _, _, lines = make_with_pusher(tmp_path, [[blocked], [blocked], [blocked], [opened]], pusher)
+    result = supply.supply(['yellow'])
+    assert result.ok and result.placed == 1 and result.pushes == 1
+    assert pusher.calls == [('yellow', 0, 1, pusher.calls[0][3])]
+    assert any('yellow 집기' in line for line in lines)
+
+
+# PUSH_MAX 번 밀어도 안 열리면 그 큐브는 모자란 개수로 친다 (오류가 아니다).
+def test_gives_up_after_push_max(tmp_path):
+    blocked = cube('yellow', 0.0, 0.0, ok0=False, ok90=False)
+    pusher = FakePusher()
+    supply, _, pts, _ = make_with_pusher(tmp_path, [[blocked]], pusher)
+    result = supply.supply(['yellow'])
+    assert result.ok and result.placed == 0 and result.shortage == 1
+    assert result.pushes == int(pts['PUSH_MAX']) and [c[1] for c in pusher.calls] == [0, 1, 2]
+
+
+# 안전하게 밀 곳이 없으면(pusher 가 False) 바로 그만둔다. 주문 색이 아예 없으면 밀지 않는다.
+def test_no_safe_push_or_no_cube_means_no_push(tmp_path):
+    blocked = cube('yellow', 0.0, 0.0, ok0=False, ok90=False)
+    pusher = FakePusher(answers=(False,))
+    supply, _, _, _ = make_with_pusher(tmp_path, [[blocked]], pusher)
+    assert supply.supply(['yellow']).pushes == 0 and len(pusher.calls) == 1
+
+    pusher = FakePusher()
+    supply, _, _, _ = make_with_pusher(tmp_path, [[cube('red', 0.0, 0.0)]], pusher)
+    assert supply.supply(['yellow']).shortage == 1 and not pusher.calls
+
+
+# 큐브 각도는 로봇 기준으로 바뀌어 Target 에 남는다 (밀기 정책이 쓴다).
+def test_target_keeps_cube_yaw_in_base():
+    A = [[0.0, -1.0], [-1.0, 0.0]]
+    target = to_target(cube('red', 0.0, 0.0, yaw=20.0), (0.0, 0.0), A, [0.0, 0.0], 0.0, 1.0)
+    assert abs(wrap180(target.yaw - cam_map.angle_to_base(20.0, A))) < 1e-6
+
+
+# 상자 2 테두리: 모서리 큐브 중심 범위에서 15 mm 밖까지만 상자 안으로 본다. 값이 없으면 전부 통과.
+def test_inside_box_uses_corner_cubes_with_small_tolerance():
+    corners = [[-68.7, -680.8], [-336.2, -687.0], [-74.9, -415.1], [-342.2, -417.8]]
+    assert inside_box(-205.0, -550.0, corners)              # 상자 2 가운데
+    assert inside_box(-60.0, -550.0, corners)               # 벽에 붙은 큐브 (측정 오차 안)
+    assert not inside_box(60.0, -550.0, corners)            # 상자 1 의 가장 가까운 큐브 자리
+    assert not inside_box(-205.0, -380.0, corners)          # 상자 밖 (로봇 쪽)
+    assert inside_box(60.0, -550.0, None)
+
+
+# 스캔 화면에 걸린 상자 1 의 큐브는 버린다 (11/27 실물: 상자 1 에 둔 노랑을 집으러 감).
+def test_scan_drops_cubes_outside_box2():
+    pts = Points(POINTS)                                    # 실제 변환값과 실제 상자 2 범위
+    lines = []
+    robot = RobotIO(pts, dry_run=True, log=lines.append)
+    robot.tcp_pose = lambda: [-236.4, -489.8, 355.2, -2.5, 0.8, -178.8]     # P_SCAN_BOX2_0 의 실제 TCP
+    A, T = pts['BOX2_CAM_A'], pts['BOX2_CAM_T']
+
+    # 로봇 좌표 (x, y) 에 큐브가 보이도록 카메라 좌표를 거꾸로 구한다.
+    def at(label, x, y):
+        det = A[0][0] * A[1][1] - A[0][1] * A[1][0]
+        bx, by = x - (-236.4) - T[0], y - (-489.8) - T[1]
+        return cube(label, (A[1][1] * bx - A[0][1] * by) / det, (-A[1][0] * bx + A[0][0] * by) / det)
+
+    supply = Supply(robot, pts, lambda: [at('yellow', -200.0, -550.0), at('yellow', 60.0, -500.0)], log=lines.append)
+    supply.box_filter = True
+    targets = supply.scan()
+    assert len(targets) == 1 and abs(targets[0].x + 200.0) < 0.5
+    assert any('상자 밖의 큐브 1개' in line for line in lines)

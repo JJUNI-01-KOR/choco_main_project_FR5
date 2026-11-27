@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'vision_node = fr5_vision.vision_node:main',
+            'vision_view = fr5_vision.vision_view:main',
         ],
     },
 )
