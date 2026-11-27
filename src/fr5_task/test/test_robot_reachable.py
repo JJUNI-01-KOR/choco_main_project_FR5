@@ -48,3 +48,10 @@ def test_reachable_only_for_a_usable_solution(answer, ok):
 
 def test_reachable_in_dry_run_cannot_check_and_says_yes():
     assert RobotIO({}, dry_run=True, log=lambda *_: None).reachable(POSE, REF) is True
+
+
+def test_ik_gives_joints_without_moving_and_none_when_unusable():
+    robot = io((0, list(REF)))
+    assert robot.ik(POSE, REF) == REF and not robot.robot.moved
+    assert io(112).ik(POSE, REF) is None
+    assert RobotIO({}, dry_run=True, log=lambda *_: None).ik(POSE, REF) is None

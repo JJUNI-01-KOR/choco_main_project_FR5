@@ -16,10 +16,10 @@ ROS 도 로봇도 모르는 순수 계산이다. 각도는 전부 base 에서 �
      아니면 손가락이 큐브 모서리를 비스듬히 문다. check_place_config 로 확인한다.
   5. 상자에서는 밀기로 틈이 열린 축으로만 집을 수 있다. 3 의 rz 는 손가락이 글자의 위·아래 면을
      잡는 방향이다 (놓을 때 손가락이 줄과 직각이라 옆 큐브와 안 부딪힌다). 좌·우 면 쪽만 열렸으면
-     그 방향으로 집어서 빈 자리(P_REORIENT)에 같은 rz 로 내려놓고, 위·아래 면으로 다시 잡는다
-     (큐브 방향은 그대로라서 다시 잡는 rz 는 3 의 값). plan_grasp 이 이 순서를 정한다.
+     그 방향으로 집어서 빈 자리(P_REORIENT)에 손목을 돌려 반듯하게 내려놓고, 위·아래 면으로 다시 잡는다.
+     돌릴 각은 상자 → 자리, 자리 → 글자 자리 두 구간에 나눈다 (spot_variants 중에서 letter_pick 이 고른다).
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 def wrap180(deg):
@@ -81,10 +81,25 @@ class GraspPlan:
     final_rz: float             # 판 1 에 놓기 전에 마지막으로 집는 rz (손가락이 글자 위·아래 면을 잡음)
     first_rz: float = None      # 중간 재잡기가 필요할 때 처음 집는 rz (좌·우 면). 없으면 None
     place_rz: float = None      # 이 계획으로 집었을 때 판 1 에 놓는 rz (대체 계획이면 PLACE_RZ_DEG + 180°)
+    spot_rz: float = None       # 재잡기 자리에 내려놓는 rz (spot_variants 가 채운다)
 
     @property
     def regrasp(self):
         return self.first_rz is not None
+
+    @property
+    def last_rz(self):
+        """판으로 옮기기 직전에 쥔 rz. 재잡기면 큐브가 자리에서 (spot_rz - first_rz) 만큼 돈 것을 따라간다."""
+        return wrap180(self.final_rz + self.spot_rz - self.first_rz) if self.regrasp else self.final_rz
+
+
+def spot_variants(plan):
+    """재잡기 자리에 큐브가 반듯하게 놓이는 네 가지 계획 (글자 방향은 90° 단위로 다르다).
+
+    놓는 rz 가 place_rz + 90°k 면 큐브 모서리가 놓는 자세의 축과 나란해진다. 어느 것이든 다시 잡는
+    last_rz 가 따라 돌기 때문에 판에서는 글자가 정면으로 선다.
+    """
+    return [replace(plan, spot_rz=wrap180(plan.place_rz + 90.0 * k)) for k in range(4)]
 
 
 def plan_options(up_base_deg, open_up_down, open_left_right, place_rz_deg, face_deg, ref_rz_deg=None):
