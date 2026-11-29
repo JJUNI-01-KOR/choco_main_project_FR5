@@ -13,18 +13,22 @@ GUI(/task/command)나 실행 인자(order)로 주문을 받아
   # 실물, 쌓기만 (글자 모델 없이). conveyor_node 를 먼저 켠다
   ros2 run fr5_task task_manager --ros-args -p order:=YELLOW2 -p parts:=stack
 
-  # 실물, 글자만
-  ros2 run fr5_task task_manager --ros-args -p order:=RED1 -p parts:=letters \
+  # 실물, 글자만 (글자 모델은 torch 가 필요해서 가상환경 파이썬으로)
+  ros2 run --prefix ~/venvs/choco_yolo/bin/python fr5_task task_manager --ros-args -p order:=RED1 -p parts:=letters \
       -p letter_model:=$HOME/choco_ws/models/letter_obb.pt -p orient_model:=<방향 모델 경로>
 
   # 실물, GUI 주문을 기다린다 (order 를 주지 않는다)
-  ros2 run fr5_task task_manager --ros-args -p letter_model:=... -p orient_model:=... -p push_model:=...
+  ros2 run fr5_task task_manager --ros-args -p letter_model:=... -p orient_model:=...
+
+  밀기(push_model)와 글자 모델은 torch 가 필요하다. 시스템 파이썬에는 없으니 가상환경 파이썬으로 실행한다:
+  ros2 run --prefix ~/venvs/choco_yolo/bin/python fr5_task task_manager --ros-args ... -p push_model:=...
 
 토픽
   받음: /task/command (TaskCommand), /emergency_stop (Bool, true 정지·false 해제), /conveyor/sensor (Bool)
   보냄: /task/status (TaskStatus, 0.5초마다), /conveyor/cmd (String, S 가동·X 정지), /joint_states (rad, GUI 로봇 화면용)
 """
 import math
+import os
 import queue
 import threading
 import time
@@ -161,6 +165,7 @@ def build(node, pts, robot, log, need_letters):
         vision = FakeVision(color, box=int(get('fake_box')),
                             belt=[c.strip() for c in get('fake_belt').split(',') if c.strip()])
         picker = FakePicker(robot, pts)
+        letter_scan, pusher = (lambda: []), None        # 가짜 상자 1 은 비어 있다
         if pts.get('BOX2_CAM_A') is None:
             pts._flat.update(BOX2_CAM_A=[[0.0, -1.0], [-1.0, 0.0]], BOX2_CAM_T=[0.0, 0.0],
                              GRIP_AXIS_DEG=0, GRIP_TURN_SIGN=1)
@@ -170,14 +175,18 @@ def build(node, pts, robot, log, need_letters):
         if need_letters and not (letter_model and get('orient_model')):
             raise RuntimeError('글자 배열에는 letter_model 과 orient_model 이 필요하다 (쌓기만 하려면 parts:=stack)')
         vision = Vision(pts, log=log, letter_model=letter_model, orient_model=get('orient_model'))
-        picker = None
+        picker = letter_scan = pusher = None
+        push_model = os.path.expanduser(get('push_model')) if get('push_model') else ''
         if letter_model:
             from .letter_pick import LetterPick
             picker = LetterPick(robot, pts, vision.letters, log=log)
-            if get('push_model'):               # torch 가 필요해서 쓸 때만 불러온다
-                import os
+            letter_scan = picker.scan           # 글자 회수 때 상자 1 의 빈 곳을 찾는다
+            if push_model:                      # torch 가 필요해서 쓸 때만 불러온다
                 from .push_policy import make_push_picker
-                picker = make_push_picker(picker, robot, pts, os.path.expanduser(get('push_model')), log=log)
+                picker = make_push_picker(picker, robot, pts, push_model, log=log)
+        if push_model:                          # 상자 2 도 같은 밀기 정책 (권오민 supply_push)
+            from .supply_push import SupplyPush
+            pusher = SupplyPush(robot, pts, push_model, log=log)
 
     def start_belt():
         node.arrived.clear()
@@ -188,7 +197,8 @@ def build(node, pts, robot, log, need_letters):
     wait = node.wait_arrived
     if dry:                                     # 흐름만 볼 때는 도착 제한 시간(12초)을 다 기다리지 않는다
         wait = lambda timeout: node.wait_arrived(min(timeout, 1.0))     # noqa: E731
-    parts = Parts(robot, pts, picker=picker, box_detect=vision.box2, belt_fix=vision.belt_fixer(),
+    parts = Parts(robot, pts, picker=picker, letter_scan=letter_scan, box_detect=vision.box2, pusher=pusher,
+                  belt_fix=vision.belt_fixer(),
                   start_belt=start_belt, stop_belt=lambda: node.conveyor('X'),
                   wait_arrived=wait, log=log)
     return parts, vision
@@ -212,6 +222,7 @@ def run(node):
     robot = RobotIO(pts, ip=get('ip'), dry_run=get('dry_run'), log=log)
     if get('vel_move') > 0:
         robot.vel_move = float(get('vel_move'))
+        robot.vel_cap = float(get('vel_move'))      # 구간 속도(VEL_*)도 이 값을 넘지 않게 (supply_test 와 같음)
     node.robot = robot
     robot.connect()
     parts, vision = build(node, pts, robot, log, need_letters=first is None or bool(first.word))

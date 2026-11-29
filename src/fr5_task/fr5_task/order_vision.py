@@ -168,10 +168,14 @@ class FakePicker:
     def __init__(self, robot, points):
         self.robot, self.pts = robot, points
         self.carry_pose = None
+        self.picked = []
 
     def pick(self, needed):
         from .letter_pick import OK, PickResult
         label = sorted(k for k, v in needed.items() if v > 0)[0]
         self.robot.move_point('P_SCAN_BOX1_0')
         self.carry_pose = self.pts.pose('P_SLOT1_1')
-        return PickResult(OK, label, place_rz=float(self.pts['PLACE_RZ_DEG']))
+        x = 100.0 + 30.0 * len(self.picked)            # 상자 1 에서 집은 자리 (회수 때 자리가 모자라면 쓴다)
+        self.picked.append(label)
+        return PickResult(OK, label, x=x, y=-550.0, final_rz=float(self.pts['PLACE_RZ_DEG']),
+                          place_rz=float(self.pts['PLACE_RZ_DEG']))

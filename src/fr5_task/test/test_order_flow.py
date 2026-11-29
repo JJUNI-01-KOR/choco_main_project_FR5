@@ -45,9 +45,10 @@ def test_parse_order_rejects(letters, colors):
 class FakeParts:
     """parts 의 답을 미리 정해 두고 불린 순서를 적는다."""
 
-    def __init__(self, letters='OK', box=0, belt=(), supply='OK', back=True):
+    def __init__(self, letters='OK', box=0, belt=(), supply='OK', back=True, back_letters=True):
         self.calls = []
-        self._letters, self._box, self._belt, self._supply, self._back = letters, box, list(belt), supply, back
+        self._letters, self._box, self._belt, self._supply = letters, box, list(belt), supply
+        self._back, self._back_letters = back, back_letters
 
     def letters(self, word, digit, step):
         self.calls.append('letters')
@@ -72,7 +73,11 @@ class FakeParts:
 
     def return_stack(self, layers):
         self.calls.append(f'return{layers}')
-        return SimpleNamespace(ok=self._back)
+        return SimpleNamespace(ok=self._back, status='OK' if self._back else 'NO_SPACE')
+
+    def return_letters(self):
+        self.calls.append('return_letters')
+        return SimpleNamespace(ok=self._back_letters, status='OK' if self._back_letters else 'GRIP_FAILED')
 
     def home(self):
         self.calls.append('home')
@@ -88,9 +93,10 @@ def test_full_order_from_box_only():
     f, seen = flow(parts)
     result = f.run(Order('RED', '2', 'red', 2))
     assert result.ok and (result.letters, result.stacked, result.from_belt) == (4, 2, 0)
-    assert parts.calls == ['letters', 'supply', 'return2', 'home']
+    assert parts.calls == ['letters', 'supply', 'return2', 'return_letters', 'home']    # 탑 먼저, 글자 다음
     assert seen[-1] == ('IDLE', 6, 6, '')
-    assert [s[0] for s in seen if s[0] in ('M2_RETURN', 'HOME')] == ['M2_RETURN', 'HOME']
+    assert [s[0] for s in seen if s[0] in ('M2_RETURN', 'M1_RETURN', 'HOME')] == ['M2_RETURN', 'M1_RETURN', 'HOME']
+    assert result.returned
 
 
 def test_shortage_is_filled_from_belt_and_other_colors_are_skipped():
@@ -130,13 +136,29 @@ def test_too_many_other_colors_gives_up():
     assert parts.calls == ['supply', 'belt1', 'belt1', 'belt1', 'home']     # 쌓은 것이 없어 회수는 안 한다
 
 
-def test_letter_failure_skips_stack_and_asks_person_to_clear_plate1():
+def test_letter_failure_skips_stack_and_returns_placed_letters():
     parts = FakeParts(letters='NOT_FOUND')
     f, seen = flow(parts)
     result = f.run(Order('RED', '1', 'red', 1))
-    assert result.status == ERROR and result.letters == 1
-    assert parts.calls == ['letters', 'home']
-    assert '손으로' in seen[-1][3]
+    assert result.status == ERROR and result.letters == 1 and result.returned
+    assert parts.calls == ['letters', 'return_letters', 'home']
+    assert '글자 배열 실패' in seen[-1][3] and '손으로' not in seen[-1][3]
+
+
+def test_failed_letter_return_asks_person_to_clear_plate1():
+    parts = FakeParts(box=1, back_letters=False)
+    f, seen = flow(parts)
+    result = f.run(Order('RED', '1', 'red', 1))
+    assert result.status == ERROR and not result.returned
+    assert parts.calls == ['letters', 'supply', 'return1', 'return_letters', 'home']
+    assert '글자 회수 실패' in seen[-1][3] and '판 1' in seen[-1][3]
+
+
+def test_failed_stack_return_skips_letter_return():
+    parts = FakeParts(box=1, back=False)
+    f, seen = flow(parts)
+    f.run(Order('RED', '1', 'red', 1))
+    assert parts.calls == ['letters', 'supply', 'return1', 'home']     # 큐브를 쥔 채일 수 있어 더 움직이지 않는다
 
 
 def test_supply_error_returns_what_was_stacked():
@@ -161,7 +183,7 @@ def real_parts(color, box, belt, arrive=True):
     robot = RobotIO(pts, dry_run=True, log=lines.append)
     vision = FakeVision(color, box=box, belt=belt)
     belt_cmds = []
-    parts = Parts(robot, pts, picker=FakePicker(robot, pts), box_detect=vision.box2,
+    parts = Parts(robot, pts, picker=FakePicker(robot, pts), letter_scan=lambda: [], box_detect=vision.box2,
                   belt_fix=vision.belt_fixer(), start_belt=lambda: belt_cmds.append('S'),
                   stop_belt=lambda: belt_cmds.append('X'),
                   wait_arrived=lambda timeout: arrive and bool(vision.belt), log=lines.append)
@@ -179,14 +201,36 @@ def test_real_parts_full_order_dry_run():
     assert belt_cmds == ['S', 'S']                  # 빨강 한 번, 노랑 한 번
     states = [s[0] for s in seen]
     order = ['M1_SCAN', 'M1_PICK', 'M1_PLACE', 'M2_COUNT', 'M2_SCAN', 'M2_PICK', 'M2_STACK',
-             'M2_WAIT_END', 'M2_PICK_END', 'M2_RETURN', 'HOME', 'IDLE']
+             'M2_WAIT_END', 'M2_PICK_END', 'M2_RETURN', 'M1_RETURN', 'HOME', 'IDLE']
     assert [s for i, s in enumerate(states) if s not in states[:i]] == order
     assert seen[-1] == ('IDLE', 9, 9, '')
     done = [s[1] for s in seen]
     assert done == sorted(done)                     # 끝난 개수는 줄지 않는다
+    # 회수 중에 상자를 다시 찍어도 상태는 M2_SCAN 으로 돌아가지 않는다
+    assert 'M2_SCAN' not in states[states.index('M2_RETURN'):]
     text = '\n'.join(str(x) for x in lines)
     assert 'P_STACK2 1층' in text and 'P_STACK2 2층' in text
-    assert '상자 2 놓는 높이' in text               # 빨강은 상자 2 로
+    assert text.count('회수 완료') == 2 + 7         # 탑 2층 + 글자 7개
+
+
+def test_rejected_belt_cube_goes_to_empty_spot_in_box2():
+    parts, lines, _ = real_parts('yellow', box=0, belt=['red', 'yellow'])
+    result = OrderFlow(parts, log=lines.append).run(Order('', '', 'yellow', 1), do_return=False)
+    assert result.ok and result.rejected == 1
+    text = '\n'.join(str(x) for x in lines)
+    assert '넓은 빈 곳' in text                     # 상자 2 를 찍고 빈 곳을 골랐다
+    assert '상자 2 놓는 높이' not in text           # 고정 자리로는 가지 않았다
+
+
+def test_rejected_belt_cube_falls_back_to_fixed_spot_without_camera():
+    parts, lines, _ = real_parts('yellow', box=0, belt=['red', 'yellow'])
+    parts.supplier.detect = lambda: None            # 상자 2 카메라 답 없음
+    parts.conv.read_color = lambda: 'red'
+    parts.conv.pick_and_stack(1, end_at_box=False, want='yellow')
+    text = '\n'.join(str(x) for x in lines)
+    assert '고정 자리에 놓는다' in text and '상자 2 놓는 높이' in text
+    # P_BOX2_DROP z 7.961 + 30 → 누운 큐브(25 mm) 위에서 놓는다
+    assert any('상자 2 놓는 높이' in str(x) and '38.0' in str(x) for x in lines)
 
 
 def test_real_parts_belt_never_arrives():

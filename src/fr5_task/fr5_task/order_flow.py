@@ -4,12 +4,13 @@
   parts.letters(word, digit, step)   -> .ok, .status           글자를 판 1 에 배열 (김예은 파트)
   parts.supply(color, count, step)   -> .ok, .status, .placed  상자 2 에서 집어 탑에 쌓기 (권오민 파트)
   parts.belt(color, layer, step)     -> .status (OK/OTHER/LOST/GRIP_FAILED)  벨트 큐브 1개 처리 (김찬중 파트)
-  parts.return_stack(layers)         -> .ok                    탑을 상자 2 로 회수 (권오민 파트)
+  parts.return_stack(layers)         -> .ok, .status           탑을 상자 2 로 회수 (권오민 파트)
+  parts.return_letters()             -> .ok, .status           판 1 에 놓은 글자를 상자 1 로 회수 (권오민 파트)
   parts.home()
 step(state, add=0) 은 parts 가 지금 무엇을 하는지 알릴 때 부른다. add 는 방금 끝낸 큐브 수.
 
-오류 처리 (통합설계): 하나라도 실패하면 쌓아 둔 탑을 상자 2 로 되돌리고 홈으로 간다.
-글자 큐브 회수는 아직 없다. 판 1 의 글자는 사람이 치운다.
+오류 처리 (통합설계): 하나라도 실패하면 판 2 의 탑과 판 1 의 글자를 상자로 되돌리고 홈으로 간다.
+회수는 탑 → 글자 순서다 (판 2 가 상자 2 옆이라 먼저 치우고, 글자 회수가 끝나면 로봇이 P_HOME 에 선다).
 비상 정지(EStop)와 로봇 오류(RobotError)는 여기서 잡지 않는다. 그때는 로봇을 더 움직이지 않는다.
 """
 import time
@@ -39,7 +40,7 @@ class Result:
     stacked: int = 0        # 탑에 쌓은 층 수 (회수 전)
     from_belt: int = 0      # 그중 벨트에서 받은 수
     rejected: int = 0       # 벨트에서 다른 색이라 상자 2 로 보낸 수
-    returned: bool = False  # 탑을 상자 2 로 되돌렸는지
+    returned: bool = False  # 판 위의 것을 다 되돌렸는지 (되돌릴 것이 없었으면 False)
     message: str = ''
     duration_s: float = 0.0
 
@@ -103,20 +104,12 @@ class OrderFlow:
         if problem:
             self.log(f'오류: {problem} → 탑을 되돌리고 홈으로')
             result.status, result.message = ERROR, problem
-            if result.letters:
-                problem += '. 판 1 의 글자는 손으로 상자 1 에 넣어 주세요'
             self.step('ERROR', warning=problem)
         elif self.hold_s > 0 and do_return:
             self.sleep(self.hold_s)
 
-        if result.stacked and (problem or do_return):
-            self.step('M2_RETURN')
-            back = self.parts.return_stack(result.stacked)
-            result.returned = back.ok
-            if not back.ok:
-                result.status = ERROR
-                result.message = (result.message + '. ' if result.message else '') + '탑 회수 실패'
-                self.warning = (self.warning + '. ' if self.warning else '') + '탑 회수 실패. 판 2 를 손으로 치워 주세요'
+        if problem or do_return:
+            result.returned = self._return(result)
         self.step('HOME')
         self.parts.home()
         self.step('IDLE')           # 경고는 다음 주문 전까지 남겨 둔다
@@ -124,6 +117,26 @@ class OrderFlow:
         self.log(f'주문 끝: {result.status}, 글자 {result.letters}개, 탑 {result.stacked}층 '
                  f'(벨트 {result.from_belt}, 걸러냄 {result.rejected}), {result.duration_s:.0f}초')
         return result
+
+    # 판 2 의 탑, 판 1 의 글자 순서로 되돌린다. 반환: 되돌릴 것을 다 되돌렸는지.
+    # 회수가 실패하면 남은 것은 사람이 치우도록 경고에 적고, 다음 회수도 하지 않는다 (큐브를 쥔 채일 수 있다).
+    def _return(self, result):
+        steps = []
+        if result.stacked:
+            steps.append(('M2_RETURN', lambda: self.parts.return_stack(result.stacked), '탑', '판 2'))
+        if result.letters:
+            steps.append(('M1_RETURN', self.parts.return_letters, '글자', '판 1'))
+        for state, call, what, where in steps:
+            self.step(state)
+            back = call()
+            if not back.ok:
+                text = f'{what} 회수 실패 ({back.status}). {where} 의 큐브를 손으로 치워 주세요'
+                self.log(text)
+                result.status = ERROR
+                result.message = (result.message + '. ' if result.message else '') + text
+                self.warning = (self.warning + '. ' if self.warning else '') + text
+                return False
+        return bool(steps)
 
     # 주문대로 만든다. 문제가 생기면 그 내용을 글로 돌려준다 (없으면 빈 문자열).
     def _make(self, order, result):
