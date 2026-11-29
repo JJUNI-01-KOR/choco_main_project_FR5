@@ -23,6 +23,7 @@ setup(
             'stack_test = fr5_task.stack_test:main',
             'return_test = fr5_task.return_test:main',
             'supply_test = fr5_task.supply_test:main',
+            'task_manager = fr5_task.task_manager:main',
         ],
     },
 )

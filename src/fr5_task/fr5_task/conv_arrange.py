@@ -137,6 +137,7 @@ class ConvArrange:
 
         놓는 자리는 회수(return_tray)와 같은 세 점을 돌려 쓴다. 상자에 이미 큐브가 누워 있을 수 있어
         P_BOX2_DROP 보다 BOX2_DROP_RAISE 만큼 높은 데서 놓는다 (큐브 바닥이 누운 큐브 윗면보다 위).
+        11/27 에 P_BOX2_DROP 의 z 가 18.8 → 8.0 으로 내려가서 30 으로 올렸다 (TCP z 38.0, 전과 거의 같은 높이).
         벨트 끝과 상자 2 는 손목 방향이 약 177° 달라 직선으로 못 간다. 판 2 위(P_STACK2_VIA)까지
         관절 이동한 뒤, 회수가 쓰는 길 그대로 상자 2 위로 직선 이동한다.
         """
@@ -145,7 +146,7 @@ class ConvArrange:
         self._dropped += 1
         base = self.pts.pose('P_BOX2_DROP')
         above = offset_pose(base, dx, dy, DROP_APPROACH_DZ)
-        drop = offset_pose(base, dx, dy, float(self.pts.get('BOX2_DROP_RAISE', 20.0)))
+        drop = offset_pose(base, dx, dy, float(self.pts.get('BOX2_DROP_RAISE', 30.0)))
 
         if self.pts.get('P_STACK2_VIA') is not None:
             self.robot.move_point('P_STACK2_VIA')
