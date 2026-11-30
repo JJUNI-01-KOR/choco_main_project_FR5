@@ -239,3 +239,53 @@ def test_real_parts_belt_never_arrives():
     result = f.run(Order('', '', 'blue', 1))
     assert result.status == ERROR and result.stacked == 0
     assert belt_cmds == ['S', 'X']                  # 안 오면 벨트를 세운다
+
+
+# ---------------------------------------------------------------- 탑 높이를 depth 로 재서 다음 층 높이 정하기 (11/30)
+def stacker(heights):
+    from fr5_task.conv_arrange import ConvArrange
+    pts = Points(POINTS)
+    lines = []
+    robot = RobotIO(pts, dry_run=True, log=lines.append)
+    seq = list(heights)
+    conv = ConvArrange(robot, pts, wait_arrived=lambda t: True, log=lines.append,
+                       measure_stack=lambda: seq.pop(0) if seq else None)
+    return conv, pts, lines
+
+
+def placed_z(lines, layer):
+    import re
+    for x in lines:
+        if f'P_STACK2 {layer}층:' in str(x):
+            return float(re.search(r'P\[[^,]+, [^,]+, ([-\d.]+)', str(x)).group(1))
+
+
+def test_next_layer_uses_measured_tower_height():
+    conv, pts, lines = stacker([25.0, 52.0, 75.0])
+    for layer in (1, 2, 3):
+        conv._place_on_stack(layer)
+    z0 = pts.pose('P_STACK2')[2]
+    assert placed_z(lines, 1) == round(z0, 1)
+    assert abs(placed_z(lines, 2) - (z0 + 25.0 - 1.0)) < 0.06          # 잰 25 mm - 누르는 1 mm
+    assert abs(placed_z(lines, 3) - (z0 + 52.0 - 1.0)) < 0.06          # 2층이 52 로 높게 재졌으면 그만큼 위에
+    assert any('3층 탑 높이 75 mm' in str(x) for x in lines)
+
+
+def test_odd_or_missing_height_falls_back_to_pitch():
+    conv, pts, lines = stacker([25.0, 30.0, None])    # 2층을 놓았는데 30 mm → 쓰러졌을 수 있음
+    for layer in (1, 2, 3):
+        conv._place_on_stack(layer)
+    z0, pitch = pts.pose('P_STACK2')[2], float(pts['STACK_PITCH'])
+    assert abs(placed_z(lines, 3) - (z0 + 2 * pitch)) < 0.06           # 3층은 고정 간격
+    assert any('쓰러졌거나' in str(x) for x in lines)
+
+
+def test_without_measure_keeps_fixed_pitch():
+    from fr5_task.conv_arrange import ConvArrange
+    pts = Points(POINTS)
+    lines = []
+    conv = ConvArrange(RobotIO(pts, dry_run=True, log=lines.append), pts, wait_arrived=lambda t: True,
+                       log=lines.append)
+    conv._place_on_stack(1)
+    conv._place_on_stack(2)
+    assert abs(placed_z(lines, 2) - (pts.pose('P_STACK2')[2] + float(pts['STACK_PITCH']))) < 0.06

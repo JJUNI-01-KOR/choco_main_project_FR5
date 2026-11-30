@@ -7,6 +7,7 @@ D435 는 한 프로세스만 열 수 있다. task_manager 가 도는 동안 visi
   box2()     : 상자 2 색 큐브 (권오민, vision_node.detect_colors 와 같다). 고정 노출
   markers()  : 지금 보이는 ArUco(DICT_4X4_50) 번호. 자동 노출 (marker_gate)
   belt_fix() : 벨트 끝 위치 보정 + 색 (김찬중, stack_test.make_corrector 와 같다). 고정 노출
+  stack_height() : 판 2 탑 높이 [mm] (김찬중, 11/30). depth 만 쓴다
 
 색 범위(HSV)는 고정 노출·화이트밸런스(65 / 5500)로 잰 값이고, 글자 모델은 자동 노출 사진으로 학습했다.
 그래서 쓰는 쪽에 맞춰 노출 방식을 바꾸고, 바꾼 뒤에는 자리 잡을 때까지 프레임을 버린다.
@@ -121,6 +122,29 @@ class Vision:
             self.log(f'마커 판정 실패: {e}')
             return None
 
+    # ---------------------------------------------------------------- 판 2 탑 높이
+    def stack_height(self):
+        """지금 자리에서 판 2 를 내려다보고 탑 높이 [mm] 를 잰다. 못 찾으면 None."""
+        from fr5_vision.stack_height import stack_height
+        np = self.np
+        try:
+            self._flush()
+            frames = []
+            for _ in range(FRAMES):
+                depth = self.cam.grab()[1]
+                frames.append(np.where(depth > 0, depth * 1000.0, np.nan))      # m → mm, 0 = 값 없음
+            depth = np.nanmedian(np.stack(frames), axis=0)
+            roi = self.pts.get('STACK_DEPTH_ROI', [150, 120, 848, 480])       # 위쪽은 판 밖(바닥)이 보인다
+            res = stack_height(depth, roi=tuple(roi))
+        except Exception as e:      # 카메라 오류로 주문 전체가 죽지 않게 한다 (못 재면 고정 간격으로 쌓는다)
+            self.log(f'탑 높이 재기 실패: {e}')
+            return None
+        if res is None:
+            self.log('판 2 에서 탑이 안 보임')
+            return None
+        self.log(f'탑: 꼭대기 {res["top"]:.0f} mm, 판 {res["plate"]:.0f} mm → 높이 {res["height"]:.0f} mm')
+        return res['height']
+
     # ---------------------------------------------------------------- 벨트 끝
     def belt_fixer(self):
         """ConvArrange 의 correct_pick 으로 넣을 함수를 만든다. 부르고 나면 .last_color 에 색 이름이 있다."""
@@ -175,6 +199,10 @@ class FakeVision:
 
     def markers(self):
         return {1, 2}
+
+    def stack_height(self):
+        self.layers = getattr(self, 'layers', 0) + 1     # 부를 때마다 한 층 더 쌓인 것으로 친다
+        return 25.0 * self.layers + 1.0
 
     def belt_fixer(self):
         def belt_fix():
