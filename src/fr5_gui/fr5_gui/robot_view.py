@@ -1,15 +1,18 @@
-# 3D 로봇 화면 (권오민). 관절 각도를 받아 FR5 외형과 손끝이 지나온 경로를 그린다.
+# 3D 로봇 화면 (권오민). 관절 각도를 받아 FR5 외형을 그리고, 큐브를 같이 그린다.
 #
 # 로봇 외형은 robot_model.RobotModel 이 fairino_description 의 STL 을 읽어 준다.
 # 그리퍼와 손가락은 gripper_model 이 실측 치수로 만든 모양을 플랜지에 붙여 그린다.
 # 테이블, 상자, 판, 컨베이어는 scene_layout 의 배치도 치수대로 선으로 된 상자로 그린다.
 # points.yaml 의 티칭 점은 노란 점으로 따로 찍는다. 점이 자기 물체 밖에 보이면 배치나 티칭값이 바뀐 것이다.
+# 큐브는 25 mm 상자로 그린다. 글자 큐브는 윗면에 글자를 그려 어느 쪽이 글자 위인지 보이게 하고,
+# 색 큐브는 그 색으로 칠하고 위에 색 이름을 띄운다. 어디에 무엇을 그릴지는 밖(gui_node, cube_tracker)에서 정한다.
 #
 # 마우스: 왼쪽 끌기 = 회전, 휠 = 확대, 가운데 끌기 = 이동.
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
-from PyQt5.QtGui import QFont, QVector3D
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QVector3D
 
 from fr5_gui.gripper_model import DEFAULT_PCT, finger_parts, finger_shift, fixed_parts
 from fr5_gui.robot_model import RobotModel, find_description
@@ -17,15 +20,37 @@ from fr5_gui.scene_layout import OBJECTS, TABLE_Z, TABLES, taught_points
 
 BG = '#1b1c1f'
 LINK_COLORS = [(0.55, 0.57, 0.62, 1.0)] + [(1.0, 1.0, 1.0, 1.0)] * 6    # 받침만 어둡게. 음영이 들어가 실제로는 회색으로 보인다
-TRAIL_COLOR = (0.25, 0.65, 1.0, 1.0)
 TCP_COLOR = (1.0, 0.55, 0.15, 1.0)
-TRAIL_STEP_MM = 2.0         # 손끝이 이만큼 움직였을 때만 경로에 점을 더한다
-TRAIL_MAX = 4000            # 경로 점 수 상한. 넘으면 오래된 것부터 버린다
 TOOL_Z = 160.0              # 플랜지에서 손가락 끝까지 (공구 1번)
 CUBE = 25.0
+GLYPH_PX = 96               # 글자 큐브 윗면 그림의 한 변 [px]
+GLYPH_COLOR = '#1b1c1f'
+LABEL_COLOR = (228, 230, 234, 255)      # 색 큐브 위에 띄우는 색 이름
+# 한 변 1 짜리 정육면체 (중심이 원점): 꼭짓점 8개, 삼각형 12개, 삼각형마다의 밝기 (윗면이 가장 밝다).
+# 음영 대신 면마다 밝기를 달리해 입체로 보이게 한다.
+_CUBE_V = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)])
+_CUBE_F = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                    [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+_CUBE_SHADE = [0.55, 0.55, 0.85, 0.85, 0.7, 0.7, 0.7, 0.7, 0.6, 0.6, 1.0, 1.0]
 TABLE_COLOR = (120, 124, 132, 110)
 OBJECT_COLORS = {'판': (115, 190, 140, 255), '상자': (165, 170, 180, 255), '컨베이어': (160, 205, 80, 255)}
 TAUGHT_COLOR = (1.0, 0.85, 0.2, 1.0)
+
+
+# 글자 하나를 그린 그림 (RGBA). GLImageItem 은 data[x, y] 로 읽으므로 그림의 아래쪽이 y = 0 이 되게 뒤집어 둔다.
+# 그래서 큐브의 +Y 쪽이 글자의 위가 된다.
+def glyph_image(text, px=GLYPH_PX):
+    img = QImage(px, px, QImage.Format_RGBA8888)
+    img.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(img)
+    painter.setPen(QColor(GLYPH_COLOR))
+    painter.setFont(QFont('Sans', int(px * 0.6), QFont.Black))
+    painter.drawText(img.rect(), Qt.AlignCenter, text)
+    painter.end()
+    buf = img.bits()
+    buf.setsize(px * px * 4)
+    arr = np.frombuffer(buf, np.uint8).reshape(px, px, 4).copy()
+    return np.ascontiguousarray(arr[::-1].transpose(1, 0, 2))
 
 
 class RobotView(gl.GLViewWidget):
@@ -57,12 +82,10 @@ class RobotView(gl.GLViewWidget):
         self._grip_pct = DEFAULT_PCT
         self._grip_fixed = [self._add_mesh(tris, color) for tris, color in fixed_parts()]
         self._grip_fingers = [(self._add_mesh(tris, color), side) for tris, color, side in finger_parts()]
-        self._trail = gl.GLLinePlotItem(width=2.5, color=TRAIL_COLOR, antialias=True)
         self._tcp = gl.GLScatterPlotItem(size=12, color=TCP_COLOR)
-        self._cubes = gl.GLScatterPlotItem(size=CUBE, pxMode=False)
-        for item in (self._trail, self._tcp, self._cubes):
-            self.addItem(item)
-        self._trail_pts = []
+        self.addItem(self._tcp)
+        self._cubes = {}            # 큐브 id → 그 큐브를 그리는 항목들
+        self._glyphs = {}           # 글자 → 윗면 그림 (한 번 그리면 기억해 둔다)
 
         for _, x0, x1, y0, y1 in TABLES:
             self._add_box((x0, y0, TABLE_Z - 2), (x1 - x0, y1 - y0, 2), TABLE_COLOR)
@@ -77,7 +100,6 @@ class RobotView(gl.GLViewWidget):
                 self.addItem(gl.GLScatterPlotItem(pos=np.array([xyz for _, xyz in taught], dtype=float),
                                                   size=9, color=TAUGHT_COLOR))
         self.set_joints([0, -90, 90, -90, -90, 0])
-        self.clear_trail()          # 처음 세워 둔 자세는 경로에 넣지 않는다
 
     # 삼각형 배열 (N, 3, 3) 을 제 색 그대로의 면으로 그리고 그 항목을 돌려준다.
     # 음영을 넣으면 보는 방향에 따라 흰 손가락까지 검게 보여서, 그리퍼는 음영 없이 그린다.
@@ -93,7 +115,7 @@ class RobotView(gl.GLViewWidget):
         box.translate(*corner)
         self.addItem(box)
 
-    # 관절 각도 [deg] 6개로 로봇 그림을 고치고, 손끝이 움직였으면 경로에 더한다.
+    # 관절 각도 [deg] 6개로 로봇 그림을 고친다.
     def set_joints(self, joints_deg):
         for item, T in zip(self._links, self.model.link_transforms(joints_deg)):
             item.setTransform(pg.Transform3D(T))
@@ -106,13 +128,11 @@ class RobotView(gl.GLViewWidget):
             moved = np.eye(4)
             moved[0, 3] = side * shift          # 손가락은 공구 X 방향으로 벌어진다
             item.setTransform(pg.Transform3D(flange @ moved))
-        tcp = self.model.tcp(joints_deg, TOOL_Z)[:3, 3]
-        self._tcp.setData(pos=np.array([tcp]))
-        if not self._trail_pts or np.linalg.norm(tcp - self._trail_pts[-1]) >= TRAIL_STEP_MM:
-            self._trail_pts.append(tcp)
-            del self._trail_pts[:-TRAIL_MAX]
-            if len(self._trail_pts) >= 2:
-                self._trail.setData(pos=np.array(self._trail_pts))
+        self._tcp.setData(pos=np.array([self.tcp_matrix()[:3, 3]]))
+
+    # 지금 그려진 로봇의 손끝 자세 (4x4, base 좌표 mm).
+    def tcp_matrix(self):
+        return self.model.tcp(self._joints, TOOL_Z)
 
     # 그리퍼 벌림을 바꾼다. pct: 0 = 닫힘, 100 = 44 mm 열림. 값을 받지 못하면 부르지 않아도 된다 (70 % 로 그려 둔다).
     def set_gripper(self, pct):
@@ -120,15 +140,52 @@ class RobotView(gl.GLViewWidget):
             self._grip_pct = pct
             self.set_joints(self._joints)
 
-    # 지나온 경로를 지운다 (새 주문을 시작할 때).
-    def clear_trail(self):
-        self._trail_pts = []
-        self._trail.setData(pos=np.zeros((2, 3)))
-
-    # 놓여 있는 큐브를 점으로 그린다. cubes: [(x, y, z, (r, g, b))], base 좌표 mm. 지금은 쓰는 곳이 없다.
+    # 큐브를 그린다. cubes: [(id, 글, 색 '#rrggbb', 글자 큐브인지, 자세 4x4)], base 좌표 mm.
+    #   글자 큐브면 글을 윗면에 그리고, 아니면 글을 큐브 위에 띄운다 (빈 글이면 띄우지 않는다).
+    # 목록에 없는 id 의 큐브는 지우고, 있던 큐브는 자리만 옮긴다.
     def set_cubes(self, cubes):
-        if not cubes:
-            self._cubes.setData(pos=np.zeros((0, 3)))
-            return
-        self._cubes.setData(pos=np.array([c[:3] for c in cubes], dtype=float),
-                            color=np.array([(*c[3], 1.0) for c in cubes], dtype=float))
+        alive = set()
+        for cid, text, color, is_letter, T in cubes:
+            alive.add(cid)
+            look = (text, color, is_letter)
+            parts = self._cubes.get(cid)
+            if parts is None or parts['look'] != look:
+                self._drop_cube(cid)
+                parts = self._cubes[cid] = self._make_cube(text, color, is_letter)
+                parts['look'] = look
+            parts['mesh'].setTransform(pg.Transform3D(T))
+            if parts['face'] is not None:
+                parts['face'].setTransform(pg.Transform3D(T @ parts['face_local']))
+            if parts['label'] is not None:
+                parts['label'].setData(pos=tuple(T[:3, 3] + [0, 0, CUBE]))
+        for cid in [c for c in self._cubes if c not in alive]:
+            self._drop_cube(cid)
+
+    # 큐브 하나를 그릴 항목들을 만들어 화면에 올린다.
+    def _make_cube(self, text, color, is_letter):
+        c = QColor(color)
+        rgb = np.array([c.redF(), c.greenF(), c.blueF()])
+        face_colors = np.array([[*(rgb * k), 1.0] for k in _CUBE_SHADE])
+        mesh = gl.GLMeshItem(meshdata=gl.MeshData(vertexes=_CUBE_V * CUBE, faces=_CUBE_F, faceColors=face_colors),
+                             smooth=False, shader=None, glOptions='opaque')
+        self.addItem(mesh)
+        parts = {'mesh': mesh, 'face': None, 'label': None}
+        if is_letter and text:
+            if text not in self._glyphs:
+                self._glyphs[text] = glyph_image(text)
+            k = CUBE / GLYPH_PX
+            parts['face'] = gl.GLImageItem(self._glyphs[text], glOptions='translucent')
+            parts['face_local'] = np.array([[k, 0, 0, -CUBE / 2], [0, k, 0, -CUBE / 2],
+                                            [0, 0, 1, CUBE / 2 + 0.3], [0, 0, 0, 1]])   # 윗면에서 0.3 mm 띄운다
+            self.addItem(parts['face'])
+        elif text:
+            parts['label'] = gl.GLTextItem(text=text, color=LABEL_COLOR, font=QFont('Sans', 9, QFont.Bold))
+            self.addItem(parts['label'])
+        return parts
+
+    def _drop_cube(self, cid):
+        parts = self._cubes.pop(cid, None)
+        if parts is not None:
+            for key in ('mesh', 'face', 'label'):
+                if parts[key] is not None:
+                    self.removeItem(parts[key])
