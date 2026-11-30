@@ -5,6 +5,7 @@ D435 는 한 프로세스만 열 수 있다. task_manager 가 도는 동안 visi
 
   letters()  : 상자 1 글자 스캔 (김예은, tools/yolo/16_pick_run.py 의 detect 와 같다). 자동 노출
   box2()     : 상자 2 색 큐브 (권오민, vision_node.detect_colors 와 같다). 고정 노출
+  markers()  : 지금 보이는 ArUco(DICT_4X4_50) 번호. 자동 노출 (marker_gate)
   belt_fix() : 벨트 끝 위치 보정 + 색 (김찬중, stack_test.make_corrector 와 같다). 고정 노출
 
 색 범위(HSV)는 고정 노출·화이트밸런스(65 / 5500)로 잰 값이고, 글자 모델은 자동 노출 사진으로 학습했다.
@@ -102,6 +103,24 @@ class Vision:
             self.log(f'상자 2 판정 실패: {e}')
             return None
 
+    # ---------------------------------------------------------------- ArUco 마커
+    def markers(self):
+        """여러 장 중 절반 넘게 보인 마커 번호 집합. 카메라 오류면 None."""
+        import cv2
+        try:
+            self._exposure(fixed=False)
+            self._flush()
+            detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50))
+            counts = {}
+            for _ in range(FRAMES):
+                ids = detector.detectMarkers(self.cam.grab()[0])[1]
+                for i in set() if ids is None else {int(v) for v in ids.ravel()}:
+                    counts[i] = counts.get(i, 0) + 1
+            return {i for i, n in counts.items() if n * 2 > FRAMES}
+        except Exception as e:                  # 카메라 오류로 주문 전체가 죽지 않게 한다
+            self.log(f'마커 판정 실패: {e}')
+            return None
+
     # ---------------------------------------------------------------- 벨트 끝
     def belt_fixer(self):
         """ConvArrange 의 correct_pick 으로 넣을 함수를 만든다. 부르고 나면 .last_color 에 색 이름이 있다."""
@@ -153,6 +172,9 @@ class FakeVision:
         cubes = [cube(self.color, -40.0 + 80.0 * i, 0.0) for i in range(self.box)]
         self.box = max(0, self.box - 1)         # 부를 때마다 하나씩 집혀 나간 것으로 본다
         return cubes + [cube('red' if self.color != 'red' else 'blue', 0.0, -60.0)]
+
+    def markers(self):
+        return {1, 2}
 
     def belt_fixer(self):
         def belt_fix():

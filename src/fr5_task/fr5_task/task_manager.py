@@ -42,6 +42,7 @@ from std_msgs.msg import Bool, String
 
 from fr5_interfaces.msg import TaskCommand, TaskStatus
 
+from .marker_gate import MarkerGate
 from .order_flow import Order, OrderFlow, parse_order
 from .order_parts import Parts
 from .points import Points
@@ -197,7 +198,10 @@ def build(node, pts, robot, log, need_letters):
     wait = node.wait_arrived
     if dry:                                     # 흐름만 볼 때는 도착 제한 시간(12초)을 다 기다리지 않는다
         wait = lambda timeout: node.wait_arrived(min(timeout, 1.0))     # noqa: E731
-    parts = Parts(robot, pts, picker=picker, letter_scan=letter_scan, box_detect=vision.box2, pusher=pusher,
+    gate = None
+    if pts.get('P_MARKER_ALL') is not None:     # 마커를 확인하고 상자로 간다. 티칭점이 없으면 확인하지 않는다
+        gate = MarkerGate(robot, pts, vision.markers, log=log)
+    parts = Parts(robot, pts, marker_gate=gate, picker=picker, letter_scan=letter_scan, box_detect=vision.box2, pusher=pusher,
                   belt_fix=vision.belt_fixer(),
                   start_belt=start_belt, stop_belt=lambda: node.conveyor('X'),
                   wait_arrived=wait, log=log)
