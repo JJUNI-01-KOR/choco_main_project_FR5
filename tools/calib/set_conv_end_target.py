@@ -144,6 +144,8 @@ def main():
                     values['CONV_END_SIGN_X'] = '1' if du_x > 0 else '-1'
                     values['CONV_END_SIGN_Y'] = '1' if dv_y > 0 else '-1'
                     print(f'  실측 환산값: x {STEP_MM / abs(du_x):.4f}, y {STEP_MM / abs(dv_y):.4f} mm/px')
+                    # 큐브 한 변으로 어림한 값은 5% 작게 나온다 (11/24, 11/30). 로봇이 옮겨 잰 두 값의 평균을 쓴다
+                    values['CONV_END_MM_PER_PX'] = f'{(STEP_MM / abs(du_x) + STEP_MM / abs(dv_y)) / 2:.4f}'
                 else:
                     print('  !! 화면 가로가 base y 방향이다 (축이 바뀜). 부호는 그대로 두고 이 출력을 알려 달라')
 

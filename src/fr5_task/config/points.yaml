@@ -128,9 +128,9 @@ conveyor:
   ARRIVE_TIMEOUT: 12.0      # 벨트 맨 뒤에 올린 큐브가 7.6초 걸림 (11/25), 여유 포함
   MAX_GRIP_RETRY: 2
   GRIP_OPEN_CONV_PCT: 95    # 벨트 끝에서 집을 때 벌림 (41.8 mm, 여유 한쪽 8.4 mm)
-  CONV_END_TARGET_PX: [459.5, 232.5]   # 11/24 재측정
-  CONV_END_MM_PER_PX: 0.49   # 11/24 로봇이 10 mm 옮겨 실측 (x 0.476, y 0.513)
-  CONV_END_SIGN_X: 1   # 11/24 재측정
-  CONV_END_SIGN_Y: -1   # 11/24 재측정
+  CONV_END_TARGET_PX: [460.5, 234.0]   # 11/30 재측정 (11/24 [459.5, 232.5])
+  CONV_END_MM_PER_PX: 0.4945   # 11/30 로봇이 10 mm 옮겨 실측 (x 0.4762, y 0.5128) 평균
+  CONV_END_SIGN_X: 1   # 11/30 재측정
+  CONV_END_SIGN_Y: -1   # 11/30 재측정
   CONV_END_USE_YAW: false    # 회전 보정은 방향 확인 후 켠다
   CONV_END_MAX_FIX_MM: 15    # 이보다 큰 보정값은 무시
