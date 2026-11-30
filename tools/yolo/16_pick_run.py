@@ -235,6 +235,7 @@ def main():
             return None
 
     robot = RobotIO(pts, dry_run=a.dry, log=print)
+    real_tcp = False                                # --dry 에서 실제 TCP 를 읽었는지
     if a.dry:
         # 움직이지 않으니 TCP 는 가짜(0)다. 로봇이 지금 스캔 자세에 서 있다고 보고 실제 TCP 를 읽어 쓴다
         tcp, joints = read_robot(a.ip)
@@ -250,11 +251,14 @@ def main():
                              '결과가 의미 없다. 웹 화면에서 P_SCAN_BOX1_0 으로 이동한 뒤 다시 실행한다')
             print(f'스캔 자세로 보고 계산한다: 현재 TCP ({tcp[0]:.1f}, {tcp[1]:.1f}), rz {tcp[5]:.1f}')
             robot.tcp_pose = lambda: list(tcp)
+            real_tcp = True
     if a.step:
         add_step_confirm(robot)
     robot.vel_move = a.vel
     robot.vel_pick = min(a.vel, float(pts.get('vel_pick', 10)))
     pick = LetterPick(robot, pts, detect, on_target=on_target)
+    if real_tcp:
+        pick.box_filter = True                      # 실제 TCP 를 읽었으면 --dry 에서도 상자 밖을 거른다
     picker = pick
     if a.push_model:                                # torch 가 필요해서 쓸 때만 불러온다
         from fr5_task.push_policy import make_push_picker

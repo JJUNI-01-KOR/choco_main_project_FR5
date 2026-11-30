@@ -24,6 +24,7 @@ from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
 from .letter_pose import angle_diff, check_fingers_across_row, plan_options, spot_variants
 from .letter_select import BLOCKED, Candidate, choose, open_faces
 from .robot_io import offset_pose
+from .supply import inside_box
 
 OK = 'OK'
 NO_VISION = 'NO_VISION'        # 카메라에서 답이 없음
@@ -31,7 +32,7 @@ NOT_FOUND = 'NOT_FOUND'        # 필요한 글자가 상자에서 안 보임
 NEED_PUSH = 'NEED_PUSH'        # 필요한 글자는 있지만 전부 막혀 있어 밀어야 함
 GRIP_FAILED = 'GRIP_FAILED'    # 다시 스캔해 가며 재시도했지만 못 잡음
 
-SCAN_POINTS = ['P_SCAN_BOX1_0', 'P_SCAN_BOX1_1', 'P_SCAN_BOX1_2']
+SCAN_POINTS = ['P_SCAN_BOX1_0']
 SETTLE_S = 0.5                 # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
 JOINT_TURN_DEG = 150.0         # 상자에서 손목을 이보다 많이 돌리면 접근점까지 관절 이동 (직선 이동은 J6 가 넘을 수 있음)
 
@@ -74,6 +75,8 @@ class LetterPick:
         self.carry_pose = None                  # 집은 뒤 로봇이 서 있는 접근 자세
         self.scan_rz = None                     # 마지막으로 찍은 스캔 자세의 TCP rz (손목이 덜 돌게 집는 방향을 고른다)
         self.last_cands = None                  # 마지막 스캔의 Candidate 목록 (로봇 좌표)
+        # 상자 1 테두리 밖의 검출을 뺄지. dry_run 은 로봇 위치가 가짜(0, 0)라 좌표가 뜻이 없어서 끈다
+        self.box_filter = not robot.dry_run
 
     # ---------------------------------------------------------------- 스캔
     def _calibration(self):
@@ -92,17 +95,24 @@ class LetterPick:
         seen = self.detect()
         if seen is None:
             return None
-        out = []
+        # 상자 밖의 것은 버린다 (11/30 실물: 상자 옆 ArUco 마커를 E 로 보고 집으려 함)
+        corners = self.pts.get('BOX1_CORNER_CUBES') if self.box_filter else None
+        out, outside = [], 0
         for s in seen:
             x, y = cam_map.to_base((s.x, s.y), tcp[:2], A, T)
+            if not inside_box(x, y, corners):
+                outside += 1
+                continue
             up_base = cam_map.angle_to_base(s.up, A)
             yaw_base = cam_map.angle_to_base(s.yaw, A)     # 큐브 0° 축 base 각도 (밀기 정책이 씀)
             ud, lr = open_faces(s.up, s.yaw, s.ok0, s.ok90)
             out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'yaw_base': yaw_base, 'seen': s}))
+        if outside:
+            self.log(f'[상자 1] 상자 밖의 검출 {outside}개는 무시함')
         return out
 
     def find(self, needed):
-        """필요한 글자를 찾는다. 첫 자세에서 집을 수 있는 게 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN).
+        """필요한 글자를 찾는다. 스캔 자세는 SCAN_POINTS (11/30 부터 하나).
 
         반환: (Candidate 목록 또는 None, 집을 큐브 또는 None)
         """
@@ -110,7 +120,7 @@ class LetterPick:
         if cands is None:
             return None, None
         dedup = float(self.pts.get('DEDUP_DIST', 15.0))
-        for point in SCAN_POINTS[1:1 + int(self.pts.get('MAX_RESCAN', 2))]:
+        for point in SCAN_POINTS[1:]:
             if choose(cands, needed) is not None:
                 break
             more = self.scan(point)

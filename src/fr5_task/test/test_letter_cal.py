@@ -65,3 +65,14 @@ def test_yaml_values_format():
     v = yaml_values(A_TRUE, T_TRUE)
     assert v['BOX1_CAM_A'] == '[[-0.9996, -0.0215], [-0.0197, 1.0130]]'
     assert v['BOX1_CAM_T'] == '[49.16, -45.29]'
+
+
+def test_yaml_values_for_box2_use_box2_keys():
+    v = yaml_values(A_TRUE, T_TRUE, box=2)
+    assert sorted(v) == ['BOX2_CAM_A', 'BOX2_CAM_T']
+    assert v['BOX2_CAM_T'] == '[49.16, -45.29]'
+
+
+def test_yaml_values_reject_unknown_box():
+    with pytest.raises(ValueError):
+        yaml_values(A_TRUE, T_TRUE, box=3)

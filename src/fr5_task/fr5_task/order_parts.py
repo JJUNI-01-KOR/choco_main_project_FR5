@@ -18,13 +18,16 @@
   start_belt()      : 도착 신호를 지우고 벨트를 돌린다
   stop_belt()       : 벨트 정지
   wait_arrived(sec) : 끝단 센서에 큐브가 올 때까지 기다린다 -> bool
+  marker_gate       : go(box) -> bool. 글자·공급을 시작하기 전에 마커를 확인한다 (marker_gate.MarkerGate). 없으면 확인 안 함
 """
 from .conv_arrange import ConvArrange
 from .letter_arrange import arrange
 from .letter_cycle import PickLog
 from .letter_place import LetterPlace
+from .marker_gate import NO_MARKER
 from .return_tray import NO_VISION, OK, ReturnTray
 from .return_tray import Result as ReturnResult
+from .supply import Result as SupplyResult
 from .supply import Supply
 
 
@@ -56,11 +59,12 @@ class _PlaceSteps:
 
 class Parts:
     def __init__(self, robot, points, picker=None, letter_scan=None, box_detect=None, pusher=None,
-                 belt_fix=None, start_belt=None, stop_belt=None, wait_arrived=None, log=print):
+                 belt_fix=None, start_belt=None, stop_belt=None, wait_arrived=None, marker_gate=None, log=print):
         self.robot = robot
         self.pts = points
         self.picker = picker
         self.letter_scan = letter_scan
+        self.marker_gate = marker_gate
         self.start_belt = start_belt or (lambda: None)
         self.log = log
         self._step = lambda state, add=0, warning=None: None
@@ -137,6 +141,8 @@ class Parts:
     def letters(self, word, digit, step):
         if self.picker is None:
             raise RuntimeError('글자 집기가 준비되지 않았다 (글자 모델 경로를 확인)')
+        if self.marker_gate is not None and not self.marker_gate.go(1):
+            return ReturnResult(status=NO_MARKER)
         picks = PickLog(self.picker)         # 집은 자리를 적어 둔다 (회수 때 자리가 모자라면 거기에 놓는다)
         res = arrange(_PickSteps(picks, step), _PlaceSteps(LetterPlace(self.robot, self.pts, log=self.log), step),
                       self.pts, word, digit, log=self.log)
@@ -148,6 +154,8 @@ class Parts:
         if self.supplier is None:
             raise RuntimeError('상자 2 카메라가 준비되지 않았다')
         self._step = step
+        if self.marker_gate is not None and not self.marker_gate.go(2):
+            return SupplyResult(NO_MARKER, shortage=count)
         res = self.supplier.supply([color] * count, first_layer=1)
         self._pick_history = list(res.pick_history)
         return res
