@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-# 상자 1 스캔 자세의 카메라 → 로봇 변환(BOX1_CAM_A, BOX1_CAM_T)을 잰다 (김예은, 11/25).
+# 상자 스캔 자세의 카메라 → 로봇 변환(BOX1_CAM_A/T 또는 BOX2_CAM_A/T)을 잰다 (김예은, 11/25. 11/30 상자 2 추가).
+#
+#   --box 1 (기본) : P_SCAN_BOX1_0 / --box 2 : P_SCAN_BOX2_0. 아래 설명의 "상자 1" 은 상자 2 를 잴 때는 상자 2 다.
+#   상자 2 를 잴 때도 글자 큐브로 잰다 (색 큐브를 빼고 글자 큐브를 잠깐 옮겨 놓는다). 옆 상자의 큐브 번호는 고르지 않는다.
+#   GRIP_AXIS_DEG, GRIP_TURN_SIGN 은 여기서 재지 않는다 (set_box2_cam.py).
 #
 #   [X, Y] = 찍을 때 TCP [X, Y] + A · [카메라 x, y] + T      (mm, fr5_task/letter_cal.py)
 #
@@ -35,7 +39,6 @@ from fr5_task.points import Points                                             #
 from fr5_task.robot_io import DEFAULT_IP                                       # noqa: E402
 
 SRC_YAML = os.path.join(WS, 'src', 'fr5_task', 'config', 'points.yaml')
-SAVE_DIR = os.path.join(WS, 'records', 'calib_box1')
 FRAMES = 7
 SCAN_JOINT_TOL_DEG = 1.5
 TILT_TOL_DEG = 3.0          # 스캔 때와 rx, ry 가 이보다 다르면 손끝이 기울었다 (x, y 가 틀린다)
@@ -92,8 +95,8 @@ class FakeReader:
     A, T = [[-1.0, 0.0], [0.0, 1.0]], [30.0, -40.0]
     SCAN = [-236.4, -489.8, 355.2, -2.5, 0.8, -178.9]
 
-    def __init__(self, pts):
-        self.pts, self.rng = pts, np.random.default_rng(0)
+    def __init__(self, pts, box=1):
+        self.pts, self.box, self.rng = pts, box, np.random.default_rng(0)
 
     def tcp(self, cube=None):
         if cube is None:
@@ -103,7 +106,7 @@ class FakeReader:
         return [x, y, 40.0] + self.SCAN[3:]
 
     def joints(self):
-        return self.pts.joints('P_SCAN_BOX1_0')
+        return self.pts.joints(f'P_SCAN_BOX{self.box}_0')
 
     def close(self):
         pass
@@ -155,7 +158,8 @@ def write_yaml(values):
 
 
 def main():
-    ap = argparse.ArgumentParser(description='상자 1 카메라 → 로봇 변환 측정')
+    ap = argparse.ArgumentParser(description='상자 카메라 → 로봇 변환 측정')
+    ap.add_argument('--box', type=int, choices=(1, 2), default=1, help='잴 상자 (기본 1)')
     ap.add_argument('--model', required=True)
     ap.add_argument('--orient', required=True)
     ap.add_argument('--ip', default=DEFAULT_IP)
@@ -165,15 +169,17 @@ def main():
     args = ap.parse_args()
 
     pts = Points(SRC_YAML)
-    reader = FakeReader(pts) if args.dry else ManualReader() if args.manual else RobotReader(args.ip)
+    box, point = args.box, f'P_SCAN_BOX{args.box}_0'
+    save_dir = os.path.join(WS, 'records', f'calib_box{box}')
+    reader = FakeReader(pts, box) if args.dry else ManualReader() if args.manual else RobotReader(args.ip)
     try:
         # 1) 로봇이 스캔 자세에 있는지
-        joints, taught = reader.joints(), pts.joints('P_SCAN_BOX1_0')
+        joints, taught = reader.joints(), pts.joints(point)
         if joints is not None:
             off = max(abs(a - b) for a, b in zip(joints, taught))
-            print(f'현재 관절 {np.round(joints, 1).tolist()}  /  P_SCAN_BOX1_0 {np.round(taught, 1).tolist()}  (최대 차이 {off:.2f}°)')
+            print(f'현재 관절 {np.round(joints, 1).tolist()}  /  {point} {np.round(taught, 1).tolist()}  (최대 차이 {off:.2f}°)')
             if off > SCAN_JOINT_TOL_DEG:
-                sys.exit('로봇이 P_SCAN_BOX1_0 에 있지 않다. 웹 티칭 화면에서 그 점으로 이동한 뒤 다시 실행한다')
+                sys.exit(f'로봇이 {point} 에 있지 않다. 웹 티칭 화면에서 그 점으로 이동한 뒤 다시 실행한다')
         print('\n스캔 자세의 TCP 를 읽는다' + (' (웹 화면에서 현재 TCP x y 를 본다)' if args.manual else ''))
         scan = reader.tcp()
         print(f'스캔 자세 TCP: ({scan[0]:.1f}, {scan[1]:.1f}, {scan[2]:.1f}), rx {scan[3]:.1f}, ry {scan[4]:.1f}, rz {scan[5]:.1f}')
@@ -181,12 +187,12 @@ def main():
             print('  !! rx/ry 가 5° 보다 크다. 카메라가 비스듬히 보면 평면 변환이 틀린다')
 
         # 2) 촬영
-        print('\n상자 1 을 찍는다 (여러 장 합침) ...')
+        print(f'\n상자 {box} 을(를) 찍는다 (여러 장 합침) ...')
         seen, bgr = capture(args, pts)
         if len(seen) < 3:
             sys.exit(f'큐브가 {len(seen)}개만 보인다. 3개 이상 흩어 놓는다')
-        os.makedirs(SAVE_DIR, exist_ok=True)
-        path = os.path.join(SAVE_DIR, time.strftime('%m%d_%H%M%S_scan.png'))
+        os.makedirs(save_dir, exist_ok=True)
+        path = os.path.join(save_dir, time.strftime('%m%d_%H%M%S_scan.png'))
         cv2.imwrite(path, numbered(bgr, seen))
         print(f'큐브 {len(seen)}개. 번호가 적힌 사진: {path}')
         for i, s in enumerate(seen, 1):
@@ -235,7 +241,7 @@ def main():
         if err > MAX_ERR_MM:
             print(f'  !! 남은 오차가 {MAX_ERR_MM:.0f} mm 를 넘는다. 손가락을 중심에 맞추는 것이 흔들렸거나 큐브가 움직였을 수 있다. '
                   '큐브를 다시 고르거나 더 조심스럽게 다시 잰다')
-        values = yaml_values(A, T)
+        values = yaml_values(A, T, box)
         print('\npoints.yaml 에 넣을 값:')
         for key, value in values.items():
             print(f'  {key}: {value}')
@@ -243,7 +249,8 @@ def main():
             print('(--dry: 파일은 고치지 않음)')
         elif input('\n이 값으로 points.yaml 을 고칠까? (y/n) ').strip().lower() == 'y':
             write_yaml(values)
-            print('고쳤다. 확인: 16_pick_run.py --need <글자> --put-back --vel 10')
+            print('고쳤다. 확인: ' + ('16_pick_run.py --need <글자> --put-back --vel 10' if box == 1
+                                  else '낮은 속도(--vel 10)로 큐브 하나를 집어 위치를 본다'))
     finally:
         reader.close()
 

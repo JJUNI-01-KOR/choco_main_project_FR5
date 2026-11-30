@@ -1,4 +1,4 @@
-"""상자 1 카메라 → 로봇 변환(BOX1_CAM_A/T) 맞추기 (김예은). 로봇·카메라를 모르는 순수 계산.
+"""상자 1·2 카메라 → 로봇 변환(BOX*_CAM_A/T) 맞추기 (김예은). 로봇·카메라를 모르는 순수 계산.
 
   [X, Y] = 찍을 때 TCP [X, Y] + A · [카메라 x, y] + T      (mm)
 큐브 서너 개의 (카메라 좌표, 실제 로봇 좌표) 쌍으로 구한다. 측정은 tools/calib/set_box1_cam.py.
@@ -51,6 +51,8 @@ def sanity(A):
     return warnings
 
 
-def yaml_values(A, T):
-    return {'BOX1_CAM_A': f'[[{A[0][0]:.4f}, {A[0][1]:.4f}], [{A[1][0]:.4f}, {A[1][1]:.4f}]]',
-            'BOX1_CAM_T': f'[{T[0]:.2f}, {T[1]:.2f}]'}
+def yaml_values(A, T, box=1):
+    if box not in (1, 2):
+        raise ValueError(f'상자는 1 또는 2: {box}')
+    return {f'BOX{box}_CAM_A': f'[[{A[0][0]:.4f}, {A[0][1]:.4f}], [{A[1][0]:.4f}, {A[1][1]:.4f}]]',
+            f'BOX{box}_CAM_T': f'[{T[0]:.2f}, {T[1]:.2f}]'}
