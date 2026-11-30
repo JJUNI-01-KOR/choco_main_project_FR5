@@ -26,7 +26,7 @@ OK = 'OK'
 GRIP_FAILED = 'GRIP_FAILED'     # 다시 스캔해 가며 재시도했지만 못 잡음
 NO_VISION = 'NO_VISION'         # 카메라에서 답이 없음
 
-SCAN_POINTS = ['P_SCAN_BOX2_0', 'P_SCAN_BOX2_1', 'P_SCAN_BOX2_2']
+SCAN_POINTS = ['P_SCAN_BOX2_0']
 # 상자 2 테두리: 모서리 큐브 중심(BOX2_CORNER_CUBES) 범위에서 이만큼 [mm] 밖까지를 상자 안으로 본다.
 # 벽에 붙은 큐브가 측정 오차로 빠지지 않게 하는 여유다. 상자 1 의 큐브는 120 mm 넘게 떨어져 있어 걸러진다.
 BOX_EDGE_TOL_MM = 15.0
@@ -157,7 +157,7 @@ class Supply:
             self.log(f'[상자 2] 상자 밖의 큐브 {len(targets) - len(inside)}개는 무시함')
         return inside
 
-    # 주문 색 큐브를 찾는다. 첫 자세에서 잡을 수 있는 것이 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN 회).
+    # 주문 색 큐브를 찾는다. 스캔 자세는 SCAN_POINTS (11/30 부터 하나).
     # 반환: (Target 목록, 다시 본 횟수). 카메라에서 답이 없으면 (None, 횟수).
     def find(self, color):
         targets = self.scan(SCAN_POINTS[0])
@@ -165,7 +165,7 @@ class Supply:
             return None, 0
         rescans = 0
         dedup = float(self.pts.get('DEDUP_DIST', 15.0))
-        for point in SCAN_POINTS[1:1 + int(self.pts.get('MAX_RESCAN', 2))]:
+        for point in SCAN_POINTS[1:]:
             if choose(targets, color) is not None:
                 break
             more = self.scan(point)

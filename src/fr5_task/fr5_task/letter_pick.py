@@ -31,7 +31,7 @@ NOT_FOUND = 'NOT_FOUND'        # 필요한 글자가 상자에서 안 보임
 NEED_PUSH = 'NEED_PUSH'        # 필요한 글자는 있지만 전부 막혀 있어 밀어야 함
 GRIP_FAILED = 'GRIP_FAILED'    # 다시 스캔해 가며 재시도했지만 못 잡음
 
-SCAN_POINTS = ['P_SCAN_BOX1_0', 'P_SCAN_BOX1_1', 'P_SCAN_BOX1_2']
+SCAN_POINTS = ['P_SCAN_BOX1_0']
 SETTLE_S = 0.5                 # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
 JOINT_TURN_DEG = 150.0         # 상자에서 손목을 이보다 많이 돌리면 접근점까지 관절 이동 (직선 이동은 J6 가 넘을 수 있음)
 
@@ -102,7 +102,7 @@ class LetterPick:
         return out
 
     def find(self, needed):
-        """필요한 글자를 찾는다. 첫 자세에서 집을 수 있는 게 없으면 다른 자세에서 다시 본다 (최대 MAX_RESCAN).
+        """필요한 글자를 찾는다. 스캔 자세는 SCAN_POINTS (11/30 부터 하나).
 
         반환: (Candidate 목록 또는 None, 집을 큐브 또는 None)
         """
@@ -110,7 +110,7 @@ class LetterPick:
         if cands is None:
             return None, None
         dedup = float(self.pts.get('DEDUP_DIST', 15.0))
-        for point in SCAN_POINTS[1:1 + int(self.pts.get('MAX_RESCAN', 2))]:
+        for point in SCAN_POINTS[1:]:
             if choose(cands, needed) is not None:
                 break
             more = self.scan(point)

@@ -109,8 +109,8 @@ def test_blocked_cubes_are_counted_but_not_picked(tmp_path):
     assert result.ok and result.found == 1 and result.blocked == 1
     assert result.placed == 0 and result.shortage == 1
     assert not any('상자 2 집기' in line for line in lines)
-    # 첫 자세에서 못 잡으면 다른 자세 두 곳에서 다시 본다
-    assert any('P_SCAN_BOX2_1' in line for line in lines) and any('P_SCAN_BOX2_2' in line for line in lines)
+    # 스캔 자세는 하나라 다른 자세로 옮겨 가지 않는다
+    assert not any('P_SCAN_BOX2_1' in line or 'P_SCAN_BOX2_2' in line for line in lines)
 
 
 def test_pick_goes_down_from_above_with_turn(tmp_path):
@@ -173,8 +173,8 @@ def test_blocked_cube_is_pushed_then_picked(tmp_path):
     blocked = cube('yellow', 0.0, 0.0, ok0=False, ok90=False)
     opened = cube('yellow', 5.0, 0.0)
     pusher = FakePusher()
-    # 스캔 자세 3곳에서 다 막혀 보인 뒤 밀고, 다음 스캔에서 열린다
-    supply, _, _, lines = make_with_pusher(tmp_path, [[blocked], [blocked], [blocked], [opened]], pusher)
+    # 스캔에서 막혀 보인 뒤 밀고, 다음 스캔에서 열린다
+    supply, _, _, lines = make_with_pusher(tmp_path, [[blocked], [opened]], pusher)
     result = supply.supply(['yellow'])
     assert result.ok and result.placed == 1 and result.pushes == 1
     assert pusher.calls == [('yellow', 0, 1, pusher.calls[0][3])]
@@ -221,8 +221,8 @@ def test_inside_box_uses_corner_cubes_with_small_tolerance():
 
 
 # 스캔 화면에 걸린 상자 1 의 큐브는 버린다 (11/27 실물: 상자 1 에 둔 노랑을 집으러 감).
-def test_scan_drops_cubes_outside_box2():
-    pts = Points(POINTS)                                    # 실제 변환값과 실제 상자 2 범위
+def test_scan_drops_cubes_outside_box2(tmp_path):
+    pts = points(tmp_path)                                  # 시험용 변환과 실제 상자 2 범위
     lines = []
     robot = RobotIO(pts, dry_run=True, log=lines.append)
     robot.tcp_pose = lambda: [-236.4, -489.8, 355.2, -2.5, 0.8, -178.8]     # P_SCAN_BOX2_0 의 실제 TCP

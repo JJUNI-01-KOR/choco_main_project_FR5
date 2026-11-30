@@ -178,13 +178,13 @@ def test_gives_up_after_max_retries(tmp_path):
     assert res.status == GRIP_FAILED and res.retries == int(pts.get('MAX_GRIP_RETRY', 2)) + 1
 
 
-def test_rescans_other_pose_when_first_has_nothing_pickable(tmp_path):
+def test_does_not_move_to_other_scan_poses(tmp_path):
     first = [seen('E', 0, 0, ok0=False, ok90=False)]
     second = [seen('E', 200, 0)]
     pick, robot, pts, lines = make(tmp_path, [first, second])
     res = pick.pick({'E': 1})
-    assert res.ok and res.x == pytest.approx(-200.0)
-    assert any('P_SCAN_BOX1_1' in l for l in lines)
+    assert not res.ok                                             # 스캔 자세는 하나라 다시 보지 않는다
+    assert not any('P_SCAN_BOX1_1' in l or 'P_SCAN_BOX1_2' in l for l in lines)
 
 
 def test_pick_and_put_back_returns_cube_to_same_spot(tmp_path):
