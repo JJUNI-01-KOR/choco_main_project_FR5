@@ -1,0 +1,164 @@
+# cube_tracker 시험.  실행: python3 -m pytest src/fr5_gui/test/test_cube_tracker.py
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+from fr5_gui.cube_tracker import CubeTracker, parse_scan, pose      # noqa: E402
+
+AREAS = {'box1': (0.0, 300.0, -700.0, -400.0), 'box2': (-400.0, -100.0, -700.0, -400.0)}
+BOX1 = [{'label': 'R', 'x': 100, 'y': -500, 'z': 0, 'yaw': 30},
+        {'label': 'E', 'x': 200, 'y': -600, 'z': 0, 'yaw': 0}]
+
+
+# 손끝 자세: 아래를 보는 그리퍼가 (x, y, z) 에 있고 yaw 만큼 돌아 있다.
+def tcp(x, y, z, yaw=0.0):
+    return pose(x, y, z, yaw)
+
+
+def tracker():
+    t = CubeTracker(ok_range=(55, 60), areas=AREAS)
+    t.set_scan('box1', BOX1)
+    return t
+
+
+def labels(t):
+    return sorted(c.label for c in t.cubes)
+
+
+def find(t, label):
+    return next(c for c in t.cubes if c.label == label)
+
+
+def test_scan_adds_cubes_with_kind_and_pose():
+    t = tracker()
+    t.set_scan('box2', [{'label': 'red', 'x': -200, 'y': -500, 'z': 0, 'yaw': 45}])
+    assert labels(t) == ['E', 'R', 'red']
+    assert find(t, 'R').kind == 'letter' and find(t, 'red').kind == 'color'
+    assert np.allclose(find(t, 'R').T, pose(100, -500, 0, 30))
+
+
+def test_rescan_replaces_only_that_area():
+    t = tracker()
+    t.set_scan('box2', [{'label': 'red', 'x': -200, 'y': -500, 'z': 0, 'yaw': 0}])
+    t.set_scan('box1', [{'label': 'Y', 'x': 50, 'y': -450, 'z': 0, 'yaw': 0}])
+    assert labels(t) == ['Y', 'red']
+
+
+def test_grip_ok_attaches_nearest_cube_and_it_follows_the_hand():
+    t = tracker()
+    t.update(tcp(102, -498, 0, 30), 100.0)
+    got = t.grip_result(True)
+    assert got.label == 'R' and t.held is got
+    t.update(tcp(-600, 100, 200, 120), 57.0)
+    # 손끝이 옮겨 간 만큼 큐브도 간다: 잡을 때 어긋나 있던 (-2, +2) 는 손끝 좌표계에서 그대로 남는다
+    assert np.allclose(got.T[:3, 3], (tcp(-600, 100, 200, 120) @ np.linalg.inv(tcp(102, -498, 0, 30))
+                                      @ pose(100, -500, 0, 30))[:3, 3])
+    assert np.isclose(np.degrees(np.arctan2(got.T[1, 0], got.T[0, 0])), 120.0)
+
+
+def test_grip_fail_leaves_cube_in_place():
+    t = tracker()
+    t.update(tcp(100, -500, 0), 100.0)
+    assert t.grip_result(False) is None and t.held is None
+    t.update(tcp(-600, 100, 200), 53.0)
+    assert np.allclose(find(t, 'R').T, pose(100, -500, 0, 30))
+
+
+def test_open_releases_cube_where_the_hand_is():
+    t = tracker()
+    t.update(tcp(100, -500, 0, 30), 100.0)
+    t.grip_result(True)
+    t.update(tcp(-600, 100, 5, 180), 57.0)
+    t.update(tcp(-600, 100, 5, 180), 70.0)          # 범위(55~60)보다 충분히 열림
+    assert t.held is None
+    assert np.allclose(find(t, 'R').T, pose(-600, 100, 5, 180))
+    t.update(tcp(-600, 100, 200, 180), 70.0)        # 손이 떠나도 큐브는 그 자리
+    assert np.allclose(find(t, 'R').T[:3, 3], (-600, 100, 5))
+
+
+def test_held_cube_survives_a_rescan_of_its_box():
+    t = tracker()
+    t.update(tcp(100, -500, 0), 100.0)
+    t.grip_result(True)
+    t.set_scan('box1', [{'label': 'E', 'x': 200, 'y': -600, 'z': 0, 'yaw': 0}])
+    assert labels(t) == ['E', 'R'] and t.held.label == 'R'
+
+
+def test_cube_returned_to_box_is_replaced_by_next_scan_of_that_box():
+    t = tracker()
+    t.update(tcp(100, -500, 0), 100.0)
+    t.grip_result(True)
+    t.update(tcp(-600, 100, 5), 57.0)
+    t.update(tcp(-600, 100, 5), 70.0)               # 판 위에 놓음 (어느 상자도 아님)
+    t.set_scan('box1', [])
+    assert labels(t) == ['R']                       # 판 위 큐브는 상자 스캔에 지워지지 않는다
+    t.update(tcp(-600, 100, 5), 100.0)
+    t.grip_result(True)
+    t.update(tcp(150, -550, 0), 57.0)
+    t.update(tcp(150, -550, 0), 70.0)               # 상자 1 안에 되돌림
+    t.set_scan('box1', [{'label': 'R', 'x': 151, 'y': -549, 'z': 0, 'yaw': 10}])
+    assert labels(t) == ['R'] and np.allclose(find(t, 'R').T[:3, 3], (151, -549, 0))
+
+
+def test_grab_with_no_cube_nearby_makes_an_unknown_cube():
+    t = tracker()
+    t.update(tcp(-90, 345, 70, 90), 100.0)          # 벨트 끝: 스캔된 큐브가 없다
+    got = t.grip_result(True)
+    assert got.kind == 'unknown' and len(t.cubes) == 3
+    assert np.allclose(got.T[:3, 3], (-90, 345, 70))
+
+
+def test_clear_outside_removes_cubes_on_plates_but_keeps_boxes():
+    t = tracker()
+    t.update(tcp(100, -500, 0), 100.0)
+    t.grip_result(True)
+    t.update(tcp(-600, 100, 5), 70.0)
+    t.clear_outside()
+    assert labels(t) == ['E']
+
+
+# /task/grip 이 오지 않을 때: 그리퍼 % 만으로 판정한다
+def test_without_grip_topic_settling_in_range_grabs():
+    t = tracker()
+    for pct in (100.0, 80.0, 62.0, 57.2, 57.0):
+        t.update(tcp(100, -500, 0, 30), pct)
+    assert t.held is not None and t.held.label == 'R'
+
+
+def test_without_grip_topic_closing_past_range_is_a_miss():
+    t = tracker()
+    for pct in (100.0, 80.0, 58.0, 53.2, 53.0, 53.0):   # 58 을 스쳐 지나 53 에서 멈춤
+        t.update(tcp(100, -500, 0, 30), pct)
+    assert t.held is None
+
+
+def test_pct_grab_needs_an_open_gripper_first():
+    t = tracker()
+    for pct in (100.0, 57.0, 57.0):
+        t.update(tcp(100, -500, 0), pct)
+    t.update(tcp(-600, 100, 5), 70.0)               # 놓음
+    for _ in range(3):
+        t.update(tcp(-600, 100, 5), 70.0)
+    assert t.held is None
+
+
+def test_version_changes_only_when_something_changed():
+    t = tracker()
+    v = t.version
+    t.update(tcp(0, 0, 300), 100.0)
+    assert t.version == v                           # 아무것도 쥐지 않고 움직이기만 함
+    t.update(tcp(100, -500, 0), 100.0)
+    t.grip_result(True)
+    assert t.version > v
+
+
+def test_parse_scan_reads_json_and_rejects_bad_text():
+    area, items = parse_scan('{"area": "box1", "cubes": [{"label": "Y", "x": 1, "y": 2, "z": 3, "yaw": 90}]}')
+    assert area == 'box1' and items == [{'label': 'Y', 'x': 1.0, 'y': 2.0, 'z': 3.0, 'yaw': 90.0}]
+    assert parse_scan('{"area": "box2", "cubes": [{"label": "red", "x": 1, "y": 2}]}')[1][0]['yaw'] == 0.0
+    for bad in ('not json', '{"cubes": []}', '{"area": "box1", "cubes": [{"x": 1}]}', '[]'):
+        with pytest.raises(ValueError):
+            parse_scan(bad)

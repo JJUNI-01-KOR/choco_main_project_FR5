@@ -11,5 +11,7 @@
   <exec_depend>fr5_interfaces</exec_depend>
   <exec_depend>fr5_task</exec_depend>
   <exec_depend>python3-pyqt5</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
   <export><build_type>ament_python</build_type></export>
 </package>

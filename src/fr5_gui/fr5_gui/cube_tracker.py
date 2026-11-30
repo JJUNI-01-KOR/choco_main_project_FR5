@@ -1,0 +1,149 @@
+# 큐브 추적 (권오민). 3D 화면에 그릴 큐브가 지금 어디 있는지를 스캔 결과와 그리퍼 값만으로 따라간다.
+# 화면 부품, ROS 와 무관한 계산만 있다 (시험: test_cube_tracker.py).
+#
+# 규칙
+#   - 스캔 결과가 오면 그 구역(box1, box2 ...)의 큐브를 통째로 바꾼다.
+#   - 잡힘 판정이 True 면 손끝에서 가장 가까운 큐브(NEAR_MM 이내)를 손에 붙인다. 가까운 큐브가 없으면
+#     모르는 큐브를 하나 만들어 붙인다 (스캔하지 않는 벨트에서 집을 때).
+#   - 쥔 큐브는 손끝을 따라 움직이고, 그리퍼가 열리면 그때의 자리에 놓인다.
+#   - 놓을 자리는 여기서 정하지 않는다. 로봇이 연 자리가 곧 놓인 자리다.
+# 잡힘 판정은 로봇(robot_io.grip_ok)이 /task/grip 으로 알려 주는 값을 쓴다. 그 토픽이 한 번도 오지 않으면
+# 그리퍼 위치값이 성공 범위(GRIP_OK_RANGE) 안에서 멈췄는지로 대신 판정한다.
+import json
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+COLOR_NAMES = ('red', 'orange', 'yellow', 'green', 'blue', 'purple')
+NEAR_MM = 40.0          # 잡을 때 손끝에서 이 거리 안의 큐브만 잡은 것으로 본다
+RELEASE_OVER = 3.0      # 성공 범위 위쪽 끝보다 이만큼 [%] 더 열리면 놓은 것으로 본다
+SETTLE_COUNT = 2        # % 로 판정할 때: 성공 범위 안의 값이 이 횟수만큼 이어지고
+SETTLE_STEP = 1.0       # 직전 값과 이만큼 [%] 이내로 같아야 멈춘 것으로 본다
+
+
+# (x, y, z) 에 놓이고 z 축으로 yaw [deg] 돌아간 자세 (4x4, base 좌표 mm).
+def pose(x, y, z, yaw_deg):
+    T = np.eye(4)
+    a = math.radians(yaw_deg)
+    T[:2, :2] = [[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]]
+    T[:3, 3] = (x, y, z)
+    return T
+
+
+# /task/scan 의 JSON 글을 (구역 이름, 큐브 목록) 으로 바꾼다. 형식이 틀리면 ValueError.
+#   {"area": "box1", "cubes": [{"label": "Y", "x": 261, "y": -484, "z": 8, "yaw": 170}]}
+# 좌표는 로봇 base 기준 mm, yaw 는 deg (글자 큐브는 글자 위쪽이 향하는 방향). z, yaw 는 없으면 0.
+def parse_scan(text):
+    try:
+        data = json.loads(text)
+        area = data['area']
+        items = [{'label': str(c['label']), 'x': float(c['x']), 'y': float(c['y']),
+                  'z': float(c.get('z', 0.0)), 'yaw': float(c.get('yaw', 0.0))} for c in data['cubes']]
+    except (ValueError, KeyError, TypeError) as e:
+        raise ValueError(f'스캔 결과 형식이 틀리다: {e}') from e
+    if not isinstance(area, str):
+        raise ValueError('스캔 결과 형식이 틀리다: area 가 글자가 아니다')
+    return area, items
+
+
+# 화면에 그릴 큐브 하나.
+#   kind : 'letter'(글자), 'color'(색), 'unknown'(스캔 없이 집힌 것)
+#   T    : 자세 (4x4, base 좌표 mm)
+#   area : 지금 들어 있는 구역 이름. 판 위에 있거나 손에 쥐어져 있으면 None
+@dataclass(eq=False)
+class Cube:
+    id: int
+    label: str
+    kind: str
+    T: np.ndarray
+    area: str = None
+
+
+class CubeTracker:
+    # ok_range: 잡힘 성공 범위 [%] (points.yaml 의 GRIP_OK_RANGE).
+    # areas: 구역 이름 → (x0, x1, y0, y1). 놓인 큐브가 어느 상자 안인지 가릴 때 쓴다.
+    def __init__(self, ok_range=(55.0, 60.0), areas=None):
+        self.low, self.high = float(ok_range[0]), float(ok_range[1])
+        self.areas = dict(areas or {})
+        self.cubes = []
+        self.held = None
+        self.version = 0            # 큐브가 생기거나 없어지거나 움직일 때마다 는다 (다시 그릴지 가리는 데 쓴다)
+        self._rel = None            # 쥔 큐브의 손끝 기준 자세
+        self._tcp = None
+        self._next_id = 1
+        self._use_pct = True        # /task/grip 을 받기 전까지는 % 로 잡힘을 판정한다
+        self._armed = True          # 그리퍼가 한 번 열린 뒤에만 % 판정으로 잡는다
+        self._last_pct = None
+        self._in_range = 0
+
+    # area 구역의 큐브를 스캔 결과 items(parse_scan 의 목록)로 통째로 바꾼다. 쥐고 있는 큐브는 그대로 둔다.
+    def set_scan(self, area, items):
+        self.cubes = [c for c in self.cubes if c.area != area]
+        for it in items:
+            kind = 'color' if it['label'].lower() in COLOR_NAMES else 'letter'
+            self.cubes.append(Cube(self._next_id, it['label'], kind,
+                                   pose(it['x'], it['y'], it['z'], it['yaw']), area))
+            self._next_id += 1
+        self.version += 1
+
+    # 새 손끝 자세 tcp (4x4) 와 그리퍼 위치 pct [%] 가 올 때마다 부른다. pct 는 모르면 None.
+    def update(self, tcp, pct):
+        self._tcp = np.array(tcp, dtype=float)
+        if self.held is not None:
+            moved = self._tcp @ self._rel
+            if not np.allclose(moved, self.held.T):
+                self.held.T = moved
+                self.version += 1
+        if pct is None:
+            return
+        if pct > self.high + RELEASE_OVER:
+            self._armed = True
+            if self.held is not None:
+                self._release()
+        in_range = self.low <= pct <= self.high
+        self._in_range = self._in_range + 1 if in_range else 0
+        still = self._last_pct is not None and abs(pct - self._last_pct) < SETTLE_STEP
+        if (self._use_pct and self._armed and self.held is None
+                and self._in_range >= SETTLE_COUNT and still):
+            self._attach()
+        self._last_pct = pct
+
+    # 로봇의 잡힘 판정(/task/grip)이 올 때 부른다. 잡았으면 손에 붙인 큐브를, 아니면 None 을 돌려준다.
+    def grip_result(self, ok):
+        self._use_pct = False
+        if not ok or self.held is not None or self._tcp is None:
+            return None
+        return self._attach()
+
+    # 상자 밖(판 위, 손 안)의 큐브를 모두 지운다. 새 주문을 시작할 때 부른다.
+    def clear_outside(self):
+        self.cubes = [c for c in self.cubes if c.area is not None]
+        self.held = self._rel = None
+        self.version += 1
+
+    # 손끝에서 가장 가까운 큐브를 손에 붙인다. 가까운 큐브가 없으면 모르는 큐브를 만들어 붙인다.
+    def _attach(self):
+        here = self._tcp[:3, 3]
+        near = [c for c in self.cubes if np.linalg.norm(c.T[:3, 3] - here) <= NEAR_MM]
+        if near:
+            cube = min(near, key=lambda c: np.linalg.norm(c.T[:3, 3] - here))
+        else:
+            yaw = math.degrees(math.atan2(self._tcp[1, 0], self._tcp[0, 0]))
+            cube = Cube(self._next_id, '', 'unknown', pose(*here, yaw))
+            self._next_id += 1
+            self.cubes.append(cube)
+        cube.area = None
+        self.held = cube
+        self._rel = np.linalg.inv(self._tcp) @ cube.T
+        self._armed = False
+        self.version += 1
+        return cube
+
+    # 쥔 큐브를 지금 자리에 놓는다. 상자 안이면 그 구역의 큐브가 된다.
+    def _release(self):
+        x, y = self.held.T[:2, 3]
+        self.held.area = next((name for name, (x0, x1, y0, y1) in self.areas.items()
+                               if x0 <= x <= x1 and y0 <= y <= y1), None)
+        self.held = self._rel = None
+        self.version += 1

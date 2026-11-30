@@ -4,12 +4,18 @@
 #   ros2 run fr5_gui fake_task        # 로봇 없이 화면을 시험할 때 같이 띄운다
 #
 # 화면: 왼쪽 어두운 패널(주문, 진행 상태, 비상 정지) + 가운데 3D 로봇 화면 + 아래 알림 기록 표.
+# 3D 화면: 로봇, 스캔된 큐브(상자 1 글자, 상자 2 색), 집어 옮기는 큐브.
+#          큐브가 어디 있는지는 cube_tracker 가 정한다.
 # 비상 정지: 누르면 /emergency_stop 에 true 를 보내고 버튼이 "해제" 로 바뀐다. "해제" 를 눌러 false 를 보내기 전에는
 #           새 주문을 보낼 수 없다. false 를 받아 정지를 푸는 쪽(task_manager)은 팀과 맞춰야 한다.
 # 구조: ROS2 노드는 별도 스레드(RosWorker)에서 돌고, 콜백은 시그널만 보내거나 최신 값만 적어 둔다.
 #       화면(MainWindow)은 GUI 스레드에서만 위젯을 고친다.
 # 토픽: /task/command (보냄), /emergency_stop (보냄), /task/status (받음), /joint_states (받음).
 #       /joint_states 는 설계서 4.2 에 아직 없다. 로봇 화면용으로 팀과 정해야 한다 (이름 j1~j6, 단위 rad).
+# 큐브 표시용으로 받는 값 (없어도 GUI 는 돈다. 그때는 큐브가 보이지 않을 뿐이다. 팀과 정해야 한다):
+#       /joint_states 의 name 'gripper' : 그리퍼 위치 [%] (0~100). 일곱 번째 값으로 싣는다
+#       /task/scan   (std_msgs/String)  : 스캔 결과 JSON (형식은 cube_tracker.parse_scan)
+#       /task/grip   (std_msgs/Bool)    : 로봇의 잡힘 판정 (robot_io.grip_ok 결과)
 import math
 import sys
 import time
@@ -25,9 +31,12 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
 from fr5_interfaces.msg import TaskCommand, TaskStatus
+
+from fr5_gui.cube_tracker import CubeTracker, parse_scan
+from fr5_gui.scene_layout import object_rect
 
 # 색 이름과 버튼 색 (배경, 글자)
 COLORS = {
@@ -40,6 +49,11 @@ STATUS_TIMEOUT = 2.0        # 이 시간 [초] 동안 /task/status 가 없으면
 READY_STATES = ('IDLE',)    # 새 주문을 받을 수 있는 상태
 LOG_MAX = 500               # 알림 기록 줄 수 상한
 VIEW_PERIOD_MS = 40         # 로봇 화면을 고치는 주기 (초당 25회)
+GRIP_OK_RANGE = (55.0, 60.0)    # 잡힘 성공 범위 [%]. points.yaml 을 읽으면 그 값을 쓴다
+LETTER_CUBE_COLOR = '#f2f2f2'   # 글자 큐브
+UNKNOWN_CUBE_COLOR = '#8a8f98'  # 스캔 없이 집힌 큐브 (벨트)
+# 스캔 구역 이름 → (화면에 보일 말, scene_layout 의 물체 이름)
+SCAN_AREAS = {'box1': ('상자 1', '상자 1 (글자)'), 'box2': ('상자 2', '상자 2 (색)')}
 
 # 상태 이름(설계서 8.3) → 화면에 보일 말
 STATE_TEXT = {
@@ -98,17 +112,23 @@ def make_order(color, layers):
 # 상태는 시그널로 보내고, 자주 오는 관절 각도는 최신 값만 적어 두면 화면이 타이머로 가져간다.
 class RosWorker(QThread):
     status = pyqtSignal(str, int, int, str)     # state, done, total, warning
+    scan = pyqtSignal(str)                      # /task/scan 의 JSON 글
+    grip = pyqtSignal(bool)                     # /task/grip 의 잡힘 판정
 
     def __init__(self):
         super().__init__()
         self.node = Node('gui_node')
         self.joints = None                      # 최신 관절 각도 [deg] 6개 (받기 전에는 None)
         self.joints_time = 0.0
+        self.joints_seq = 0                     # 관절 각도를 받을 때마다 는다
+        self.gripper = None                     # 최신 그리퍼 위치 [%] (실려 오지 않으면 None)
         reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self._cmd_pub = self.node.create_publisher(TaskCommand, '/task/command', reliable)
         self._estop_pub = self.node.create_publisher(Bool, '/emergency_stop', reliable)
         self.node.create_subscription(TaskStatus, '/task/status', self._on_status, 10)
         self.node.create_subscription(JointState, '/joint_states', self._on_joints, 10)
+        self.node.create_subscription(String, '/task/scan', lambda m: self.scan.emit(m.data), reliable)
+        self.node.create_subscription(Bool, '/task/grip', lambda m: self.grip.emit(m.data), reliable)
         self._executor = SingleThreadedExecutor()
         self._executor.add_node(self.node)
 
@@ -117,8 +137,12 @@ class RosWorker(QThread):
 
     def _on_joints(self, msg):
         if len(msg.position) >= 6:
+            names = list(msg.name)
+            if 'gripper' in names and names.index('gripper') < len(msg.position):
+                self.gripper = float(msg.position[names.index('gripper')])
             self.joints = tuple(math.degrees(p) for p in msg.position[:6])
             self.joints_time = time.monotonic()
+            self.joints_seq += 1
 
     def run(self):
         self._executor.spin()
@@ -155,6 +179,9 @@ class MainWindow(QMainWindow):
         self.last_status = 0.0          # 마지막으로 /task/status 를 받은 시각
         self.last_warning = ''
         self._shown_joints = None
+        self.pts = None                 # points.yaml (읽지 못하면 None)
+        self._joints_seq = 0            # 화면에 반영한 마지막 관절 각도, 큐브 상태
+        self._cubes_version = -1
         self.setWindowTitle('FR5 픽앤플레이스')
         self.resize(1600, 900)
         self.setStyleSheet(STYLE)
@@ -173,7 +200,11 @@ class MainWindow(QMainWindow):
         outer.addLayout(body, 1)
         self.statusBar().showMessage('')
 
+        ok_range = self.pts.get('GRIP_OK_RANGE', GRIP_OK_RANGE) if self.pts is not None else GRIP_OK_RANGE
+        self.tracker = CubeTracker(ok_range, {area: object_rect(obj) for area, (_, obj) in SCAN_AREAS.items()})
         self.ros.status.connect(self.on_status)
+        self.ros.scan.connect(self.on_scan)
+        self.ros.grip.connect(self.on_grip)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.refresh)
         self._timer.start(300)
@@ -324,14 +355,10 @@ class MainWindow(QMainWindow):
         title = QLabel('로봇 화면')
         title.setObjectName('viewTitle')
         bar_layout.addWidget(title)
-        hint = QLabel('왼쪽 끌기: 회전   휠: 확대   가운데 끌기: 이동   파란 선: 손끝이 지나온 경로')
+        hint = QLabel('왼쪽 끌기: 회전   휠: 확대   가운데 끌기: 이동')
         hint.setStyleSheet('background: transparent; color: #7d828b; font-size: 13px;')
         bar_layout.addWidget(hint)
         bar_layout.addStretch(1)
-        self.trail_button = QPushButton('경로 지우기')
-        self.trail_button.setObjectName('small')
-        self.trail_button.clicked.connect(self.clear_trail)
-        bar_layout.addWidget(self.trail_button)
         top_layout.addWidget(bar)
         self.view = self._make_view()
         top_layout.addWidget(self.view, 1)
@@ -357,10 +384,10 @@ class MainWindow(QMainWindow):
             from fr5_gui.robot_view import RobotView
             try:
                 from fr5_task.points import Points
-                pts = Points()
+                self.pts = Points()
             except Exception:
-                pts = None
-            return RobotView(pts)
+                self.pts = None
+            return RobotView(self.pts)
         except Exception as e:
             label = QLabel(f'로봇 화면을 띄울 수 없다\n{e}')
             label.setAlignment(Qt.AlignCenter)
@@ -405,10 +432,6 @@ class MainWindow(QMainWindow):
             group.setExclusive(True)
         self.refresh()
 
-    def clear_trail(self):
-        if hasattr(self.view, 'clear_trail'):
-            self.view.clear_trail()
-
     def connected(self):
         return time.monotonic() - self.last_status < STATUS_TIMEOUT
 
@@ -428,7 +451,7 @@ class MainWindow(QMainWindow):
         ok, _ = self.can_start()
         if not ok:
             return
-        self.clear_trail()
+        self.tracker.clear_outside()        # 지난 주문에서 판 위에 남은 큐브 그림을 지운다
         letters = self.ros.send_order(self.color, self.layers)
         self.log('주문', f'{self.color.upper()} {self.layers} 보냄 (글자 {letters})')
 
@@ -460,13 +483,57 @@ class MainWindow(QMainWindow):
                 self.log('경고', warning)
         self.refresh()
 
-    # 최신 관절 각도로 로봇 화면을 고친다. 값이 그대로면 다시 그리지 않는다.
-    def update_view(self):
-        joints = self.ros.joints
-        if joints is None or joints == self._shown_joints or not hasattr(self.view, 'set_joints'):
+    # /task/scan 을 받을 때마다 불린다 (GUI 스레드). 그 구역의 큐브를 스캔 결과로 바꾸고 무엇이 보였는지 적는다.
+    def on_scan(self, text):
+        try:
+            area, items = parse_scan(text)
+        except ValueError as e:
+            self.log('경고', str(e))
             return
-        self._shown_joints = joints
-        self.view.set_joints(joints)
+        self.tracker.set_scan(area, items)
+        count = {}
+        for it in items:
+            count[it['label']] = count.get(it['label'], 0) + 1
+        seen = ', '.join(f'{k} {v}' if v > 1 else k for k, v in count.items()) or '없음'
+        self.log('정보', f'{SCAN_AREAS.get(area, (area,))[0]} 스캔: 큐브 {len(items)}개 — {seen}')
+
+    # /task/grip 을 받을 때마다 불린다 (GUI 스레드). 잡았으면 가까운 큐브가 손에 붙는다.
+    def on_grip(self, ok):
+        cube = self.tracker.grip_result(ok)
+        if not ok:
+            self.log('경고', '큐브를 잡지 못함')
+        elif cube is not None and cube.label:
+            self.log('상태', f'{cube.label} 집음')
+
+    # 화면에 그릴 큐브 목록 (robot_view.set_cubes 의 형식).
+    def cube_shapes(self):
+        out = []
+        for c in self.tracker.cubes:
+            if c.kind == 'color':
+                out.append((c.id, c.label.upper(), COLORS[c.label.lower()][0], False, c.T))
+            elif c.kind == 'letter':
+                out.append((c.id, c.label, LETTER_CUBE_COLOR, True, c.T))
+            else:
+                out.append((c.id, '', UNKNOWN_CUBE_COLOR, False, c.T))
+        return out
+
+    # 로봇 화면을 최신 값으로 고친다 (VIEW_PERIOD_MS 마다). 값이 그대로인 것은 다시 그리지 않는다.
+    #   관절 각도 → 로봇 그림, 그리퍼 벌림. 새 표본마다 큐브 추적도 한 걸음 나아간다
+    def update_view(self):
+        if not hasattr(self.view, 'set_joints'):
+            return
+        joints = self.ros.joints
+        if joints is not None and joints != self._shown_joints:
+            self._shown_joints = joints
+            self.view.set_joints(joints)
+        if self.ros.joints_seq != self._joints_seq:
+            self._joints_seq = self.ros.joints_seq
+            if self.ros.gripper is not None:
+                self.view.set_gripper(self.ros.gripper)
+            self.tracker.update(self.view.tcp_matrix(), self.ros.gripper)
+        if self.tracker.version != self._cubes_version:
+            self._cubes_version = self.tracker.version
+            self.view.set_cubes(self.cube_shapes())
 
     # 화면을 지금 상태에 맞춘다. 타이머로도 불려 연결 끊김을 잡아낸다.
     def refresh(self):
