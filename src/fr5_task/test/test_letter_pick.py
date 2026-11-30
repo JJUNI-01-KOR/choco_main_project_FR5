@@ -295,3 +295,17 @@ def test_large_wrist_turn_over_the_box_uses_a_joint_move(tmp_path):
     robot.tcp_pose = lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 90.0]                  # 스캔 때 손목 90° → 집는 rz 와 거의 180° 차이
     assert pick.pick({'E': 1}).ok
     assert any('위: IK-MoveJ' in line for line in lines)
+
+
+# 상자 밖의 것(마커를 YOLO 가 글자로 본 것)은 버린다 (11/30 실물: 상자 오른쪽 마커를 E 로 보고 집으려 함).
+def test_scan_drops_detections_outside_box1(tmp_path):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0.0, 0.0), seen('E', -190.0, 0.0)]])
+    robot.tcp_pose = lambda: [194.4, -550.0, 410.0, -1.8, -0.9, -90.0]       # 상자 1 가운데 위
+    pick.box_filter = True
+    cands = pick.scan()
+    assert [round(c.x, 1) for c in cands] == [194.4]                          # x 384.4 는 상자 밖
+    assert any('상자 밖' in line for line in lines)
+
+
+def test_box_filter_is_on_only_for_real_robot(tmp_path):
+    assert make(tmp_path, [[]])[0].box_filter is False                        # dry_run 은 TCP 가 가짜

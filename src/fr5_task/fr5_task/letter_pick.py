@@ -24,6 +24,7 @@ from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
 from .letter_pose import angle_diff, check_fingers_across_row, plan_options, spot_variants
 from .letter_select import BLOCKED, Candidate, choose, open_faces
 from .robot_io import offset_pose
+from .supply import inside_box
 
 OK = 'OK'
 NO_VISION = 'NO_VISION'        # 카메라에서 답이 없음
@@ -74,6 +75,8 @@ class LetterPick:
         self.carry_pose = None                  # 집은 뒤 로봇이 서 있는 접근 자세
         self.scan_rz = None                     # 마지막으로 찍은 스캔 자세의 TCP rz (손목이 덜 돌게 집는 방향을 고른다)
         self.last_cands = None                  # 마지막 스캔의 Candidate 목록 (로봇 좌표)
+        # 상자 1 테두리 밖의 검출을 뺄지. dry_run 은 로봇 위치가 가짜(0, 0)라 좌표가 뜻이 없어서 끈다
+        self.box_filter = not robot.dry_run
 
     # ---------------------------------------------------------------- 스캔
     def _calibration(self):
@@ -92,13 +95,20 @@ class LetterPick:
         seen = self.detect()
         if seen is None:
             return None
-        out = []
+        # 상자 밖의 것은 버린다 (11/30 실물: 상자 옆 ArUco 마커를 E 로 보고 집으려 함)
+        corners = self.pts.get('BOX1_CORNER_CUBES') if self.box_filter else None
+        out, outside = [], 0
         for s in seen:
             x, y = cam_map.to_base((s.x, s.y), tcp[:2], A, T)
+            if not inside_box(x, y, corners):
+                outside += 1
+                continue
             up_base = cam_map.angle_to_base(s.up, A)
             yaw_base = cam_map.angle_to_base(s.yaw, A)     # 큐브 0° 축 base 각도 (밀기 정책이 씀)
             ud, lr = open_faces(s.up, s.yaw, s.ok0, s.ok90)
             out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'yaw_base': yaw_base, 'seen': s}))
+        if outside:
+            self.log(f'[상자 1] 상자 밖의 검출 {outside}개는 무시함')
         return out
 
     def find(self, needed):
