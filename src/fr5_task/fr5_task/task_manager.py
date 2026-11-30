@@ -64,6 +64,7 @@ class TaskManager(Node):
         self.declare_parameter('letter_model', '')      # 글자 검출 모델 (letter_obb.pt). 비우면 글자 배열은 못 한다
         self.declare_parameter('orient_model', '')      # 글자 방향 모델
         self.declare_parameter('push_model', '')        # 밀기 정책 (push_policy.pt). 비우면 밀지 않는다
+        self.declare_parameter('stack_depth', True)     # 판 2 탑 높이를 depth 로 재서 다음 층 높이를 정한다 (11/30)
         self.declare_parameter('dry_run', False)        # 로봇·카메라 없이 로그만
         self.declare_parameter('fake_conveyor', False)  # 벨트 없이 (dry_run 이면 자동으로 켜진다)
         self.declare_parameter('fake_box', 1)           # dry_run: 상자 2 에 있는 주문 색 큐브 수
@@ -204,7 +205,7 @@ def build(node, pts, robot, log, need_letters):
     parts = Parts(robot, pts, marker_gate=gate, picker=picker, letter_scan=letter_scan, box_detect=vision.box2, pusher=pusher,
                   belt_fix=vision.belt_fixer(),
                   start_belt=start_belt, stop_belt=lambda: node.conveyor('X'),
-                  wait_arrived=wait, log=log)
+                  wait_arrived=wait, log=log, measure_stack=vision.stack_height if get('stack_depth') else None)
     return parts, vision
 
 

@@ -9,6 +9,9 @@
   stop_conveyor()                 : 벨트 정지
   correct_pick() -> (dx, dy, drz) : 멈춘 큐브가 기준점에서 어긋난 양 [mm, mm, deg], 못 찾으면 None
   correct_stack(layer) -> (dx, dy, drz) : 아래 큐브 윗면 기준 보정, 못 찾으면 None
+  measure_stack() -> 탑 높이 [mm] 또는 None : 놓고 물러난 자리에서 depth 로 잰 높이 (11/30).
+      주면 다음 층을 P_STACK2 z + 잰 높이 + STACK_DEPTH_DZ 에 놓는다. 예상(층 x 25 mm)에서 STACK_DEPTH_TOL
+      넘게 벗어나거나 못 재면 예전처럼 STACK_PITCH 간격으로 놓는다.
 비전 함수는 없어도 된다 (None). 그러면 티칭값만으로 움직인다.
 """
 import time
@@ -37,15 +40,20 @@ class Result:
         return self.status == OK
 
 
+CUBE_MM = 25.0                    # 큐브 한 변 [mm]
+
+
 class ConvArrange:
     def __init__(self, robot, points, wait_arrived, stop_conveyor=None,
-                 correct_pick=None, correct_stack=None, read_color=None, log=print):
+                 correct_pick=None, correct_stack=None, read_color=None, log=print, measure_stack=None):
         self.robot = robot
         self.pts = points
         self.wait_arrived = wait_arrived
         self.stop_conveyor = stop_conveyor or (lambda: None)
         self.correct_pick = correct_pick
         self.correct_stack = correct_stack
+        self.measure_stack = measure_stack
+        self.tower_mm = {}                # 층 수 → 그 층을 놓은 뒤 잰 탑 높이 [mm] (못 쟀거나 이상하면 없음)
         self.read_color = read_color      # () -> 방금 찍은 큐브의 색 이름 또는 None
         self._dropped = 0                 # 상자 2 에 넣은 개수 (놓는 자리 돌려 쓰기)
         self.log = log
@@ -157,9 +165,39 @@ class ConvArrange:
 
     # ---------------------------------------------------------------- 쌓기
     def stack_pose(self, layer):
-        """layer 층에 놓는 자세 = P_STACK2 + (layer - 1) x STACK_PITCH."""
+        """layer 층에 놓는 자세.
+
+        아래 탑 높이를 depth 로 쟀으면 P_STACK2 + 잰 높이 + STACK_DEPTH_DZ (11/30),
+        아니면 P_STACK2 + (layer - 1) x STACK_PITCH.
+        STACK_DEPTH_DZ(-1 mm)는 고정 간격(24 = 큐브 25 - 1)으로 맞춰 둔 누르는 양을 그대로 둔 것이다.
+        """
+        base = self.pts.pose('P_STACK2')
+        below = self.tower_mm.get(layer - 1)
+        if layer >= 2 and below is not None:
+            return offset_pose(base, dz=below + float(self.pts.get('STACK_DEPTH_DZ', -1.0)))
         pitch = float(self.pts.get('STACK_PITCH', 25.0))
-        return offset_pose(self.pts.pose('P_STACK2'), dz=(layer - 1) * pitch)
+        return offset_pose(base, dz=(layer - 1) * pitch)
+
+    def _measure_tower(self, layer):
+        """layer 층을 놓고 물러난 뒤 탑 높이를 재서 tower_mm 에 적는다. 이상하면 적지 않는다."""
+        self.tower_mm.pop(layer, None)
+        if self.measure_stack is None:
+            return
+        point = self.pts.get('STACK_DEPTH_POINT')        # 없으면 지금 자리(P_STACK2_PICKUP)에서 찍는다
+        if point:
+            self.robot.move_point(point)
+        height = self.measure_stack()
+        expect = layer * CUBE_MM
+        if height is None:
+            self.log(f'{layer}층 탑 높이를 못 잼 → 다음 층은 고정 간격')
+            return
+        tol = float(self.pts.get('STACK_DEPTH_TOL', 8.0))
+        if abs(height - expect) > tol:
+            why = '탑이 쓰러졌거나 덜 놓였을 수 있음' if height < expect else '큐브가 비스듬히 얹혔을 수 있음'
+            self.log(f'!! {layer}층 탑 높이 {height:.0f} mm (예상 {expect:.0f}) → {why}. 다음 층은 고정 간격')
+            return
+        self.tower_mm[layer] = height
+        self.log(f'{layer}층 탑 높이 {height:.0f} mm (예상 {expect:.0f})')
 
     def _place_on_stack(self, layer):
         above = self.pts.pose('P_STACK2_PICKUP')
@@ -183,6 +221,7 @@ class ConvArrange:
         self.robot.movel(place, vel=self.robot.vel_pick, what=f'P_STACK2 {layer}층')
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))   # 천천히 연다
         self.robot.movel(above, vel=self.robot.vel_pick, what='P_STACK2_PICKUP (후퇴)')
+        self._measure_tower(layer)
 
     # ---------------------------------------------------------------- 검증
     def verify(self, stack_colors):
