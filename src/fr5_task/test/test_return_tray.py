@@ -64,7 +64,16 @@ def test_drop_goes_down_from_above_and_back_up():
     assert ['위' in line for line in drop_lines] == [True, False, True]
     above_z = pts.pose('P_BOX2_DROP')[2] + DROP_APPROACH_DZ
     assert f'{above_z:.1f}' in drop_lines[0]
-    assert robot.tcp_pose() == pts.pose('P_STACK2_PICKUP')   # 끝나면 탑 위로 돌아와 있다
+    above = pts.pose('P_BOX2_DROP')
+    above[2] += DROP_APPROACH_DZ
+    assert all(abs(a - b) < 1e-6 for a, b in zip(robot.tcp_pose(), above))   # 마지막 큐브 뒤에는 탑 위로 돌아가지 않는다 (12/01)
+
+
+# 탑 위로 돌아가는 것은 집을 층이 남았을 때만이다 (3층이면 두 번).
+def test_goes_back_above_stack_only_when_layers_remain():
+    tray, _, _, lines = make()
+    assert tray.return_stack(3).ok
+    assert sum('(복귀)' in line for line in lines) == 2
 
 
 def test_retries_then_succeeds():

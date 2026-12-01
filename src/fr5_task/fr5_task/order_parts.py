@@ -26,7 +26,7 @@ from .letter_arrange import arrange
 from .letter_cycle import PickLog
 from .letter_place import LetterPlace
 from .marker_gate import NO_MARKER
-from .return_tray import NO_VISION, OK, ReturnTray
+from .return_tray import OK, ReturnTray
 from .return_tray import Result as ReturnResult
 from .supply import Result as SupplyResult
 from .supply import Supply
@@ -204,15 +204,10 @@ class Parts:
         tray = ReturnTray(self.robot, self.pts, log=self.log)
         if self.letter_scan is None:
             return tray.return_letters(word, digit, only=[slot for _, slot in arranged.placed])
-        occupied = self.look_box1()
-        if occupied is None:
-            self.log('카메라에서 답이 없어 상자 1 의 빈 자리를 확인하지 못함 → 글자 회수 안 함')
-            return ReturnResult(status=NO_VISION)
         # 놓은 순서와 집은 순서가 같다. 재잡기한 큐브는 상자에서 집은 각도를 모른다 (letter_cycle 과 같음)
         picked = {slot: (r.x, r.y, None if r.regrasped else r.final_rz)
                   for (_, slot), r in zip(arranged.placed, picks)}
-        return tray.return_letters(word, digit, only=[slot for _, slot in arranged.placed], occupied=occupied,
-                                   picked=picked, rescan=self.look_box1)
+        return tray.return_letters(word, digit, only=[slot for _, slot in arranged.placed], picked=picked, rescan=self.look_box1)
 
     def home(self):
         self.robot.move_point('P_HOME')
