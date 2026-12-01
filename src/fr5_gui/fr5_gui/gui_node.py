@@ -36,7 +36,7 @@ from std_msgs.msg import Bool, String
 from fr5_interfaces.msg import TaskCommand, TaskStatus
 
 from fr5_gui.cube_tracker import CubeTracker, parse_scan
-from fr5_gui.scene_layout import object_rect
+from fr5_gui.scene_layout import SCAN_AREAS, object_rect
 
 # 색 이름과 버튼 색 (배경, 글자)
 COLORS = {
@@ -52,8 +52,6 @@ VIEW_PERIOD_MS = 40         # 로봇 화면을 고치는 주기 (초당 25회)
 GRIP_OK_RANGE = (55.0, 60.0)    # 잡힘 성공 범위 [%]. points.yaml 을 읽으면 그 값을 쓴다
 LETTER_CUBE_COLOR = '#f2f2f2'   # 글자 큐브
 UNKNOWN_CUBE_COLOR = '#8a8f98'  # 스캔 없이 집힌 큐브 (벨트)
-# 스캔 구역 이름 → (화면에 보일 말, scene_layout 의 물체 이름)
-SCAN_AREAS = {'box1': ('상자 1', '상자 1 (글자)'), 'box2': ('상자 2', '상자 2 (색)')}
 
 # 상태 이름(설계서 8.3) → 화면에 보일 말
 STATE_TEXT = {
