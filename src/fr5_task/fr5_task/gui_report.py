@@ -36,7 +36,7 @@ def start():
         return False
 
 
-# area 구역('box1', 'box2')의 스캔 결과를 내보낸다. 반환: 내보냈는지.
+# area 구역('box1', 'box2', 'conv')의 스캔 결과를 내보낸다. 반환: 내보냈는지.
 # cubes: label, x, y, yaw 를 가진 것들 (supply.Target). z: 큐브 중심 높이 [mm, base 기준].
 # yaw: 큐브에서 각도 [deg] 를 꺼내는 함수. 안 주면 큐브의 yaw 값 (없으면 0).
 def scan(area, cubes, z=0.0, yaw=None):
@@ -50,3 +50,34 @@ def scan(area, cubes, z=0.0, yaw=None):
     except Exception:
         return False
     return True
+
+
+# 벨트 끝 보정 함수(order_vision.belt_fixer 가 만든 것)를 감싸, 찍을 때마다 본 큐브를 GUI 에 알리게 한다 (12/01).
+# 벨트는 상자처럼 여러 개를 찍지 않는다: P_CONV_END_WAIT 에서 끝에 멈춘 큐브 하나의 색과 어긋난 양만 안다.
+#   - 색을 봤으면 집는 점(P_CONV_END_PICK) + 보정값 (dx, dy) 자리에 그 색 큐브 하나를 'conv' 구역으로 보낸다.
+#     보정값을 못 구했으면(None) 티칭한 집는 점에 띄운다 (로봇도 그 자리로 집으러 간다).
+#   - 색을 못 봤으면 구역을 비운다 (앞서 띄운 큐브가 화면에 남지 않게).
+# 돌려주는 값과 last_color 는 감싸기 전과 같다. 알림이 실패해도 작업은 그대로 간다.
+# belt_fix 가 None 이면 None. send: 보내는 함수 (시험용. 안 주면 scan).
+def belt_reporter(belt_fix, points, send=None):
+    if belt_fix is None:
+        return None
+    from types import SimpleNamespace
+    from .supply import CUBE_CENTER_Z
+    send = send or scan
+    start()     # 첫 큐브가 오기 전에 GUI 와 이어 둔다
+
+    def fix_and_report():
+        fix = belt_fix()
+        fix_and_report.last_color = color = getattr(belt_fix, 'last_color', None)
+        try:
+            px, py, pz = points.pose('P_CONV_END_PICK')[:3]
+            dx, dy, drz = fix if fix is not None else (0.0, 0.0, 0.0)
+            cubes = [SimpleNamespace(label=color, x=px + dx, y=py + dy, yaw=drz)] if color else []
+            send('conv', cubes, z=pz + CUBE_CENTER_Z)
+        except Exception:       # 화면 표시용이라 작업을 멈추지 않는다
+            pass
+        return fix
+
+    fix_and_report.last_color = getattr(belt_fix, 'last_color', None)
+    return fix_and_report

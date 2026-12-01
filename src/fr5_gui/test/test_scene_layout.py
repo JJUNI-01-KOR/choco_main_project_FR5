@@ -59,3 +59,14 @@ def test_scan_poses_are_above_their_boxes(pts):
         x, y = model.tcp(pts.joints(scan))[:2, 3]
         x0, x1, y0, y1 = object_rect(box)
         assert x0 <= x <= x1 and y0 <= y <= y1, f'{scan} 손끝 ({x:.0f}, {y:.0f}) 이 {box} 밖이다'
+
+
+# 스캔 구역(상자 1·2, 벨트 끝)마다 화면의 물체가 있고, 벨트 끝 집는 점이 벨트 구역 안이다 (12/01 벨트 추가).
+def test_scan_areas_have_objects():
+    from fr5_gui.scene_layout import SCAN_AREAS, object_rect
+    assert set(SCAN_AREAS) == {'box1', 'box2', 'conv'}
+    for _, obj in SCAN_AREAS.values():
+        object_rect(obj)                                    # 없으면 KeyError
+    x0, x1, y0, y1 = object_rect(SCAN_AREAS['conv'][1])
+    x, y = Points(POINTS_YAML).pose('P_CONV_END_PICK')[:2]
+    assert x0 <= x <= x1 and y0 <= y <= y1

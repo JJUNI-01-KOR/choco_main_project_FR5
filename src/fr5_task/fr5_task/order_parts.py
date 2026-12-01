@@ -21,6 +21,7 @@
   measure_stack()   : 판 2 탑 높이 [mm] 또는 None. 주면 다음 층 높이를 잰 값으로 정한다 (conv_arrange)
   marker_gate       : go(box) -> bool. 글자·공급을 시작하기 전에 마커를 확인한다 (marker_gate.MarkerGate). 없으면 확인 안 함
 """
+from . import gui_report
 from .conv_arrange import ConvArrange
 from .letter_arrange import arrange
 from .letter_cycle import PickLog
@@ -94,6 +95,8 @@ class Parts:
         self._pick_history = []     # 상자 2 에서 집은 자리 (탑 회수 때 자리가 모자라면 여기에 놓는다)
         self._scanning = True       # 상자 2 를 찍을 때 M2_SCAN 을 알릴지
 
+        # 벨트 끝에서 큐브를 찍을 때마다 GUI 3D 화면에 그 큐브를 띄운다 (12/01 권오민). 보정값과 색은 그대로 돌려준다
+        belt_fix = gui_report.belt_reporter(belt_fix, points)
         self.conv = ConvArrange(robot, points, wait_arrived=wait_arrived or (lambda timeout: False),
                                 stop_conveyor=stop_belt, correct_pick=belt_fix,
                                 read_color=(lambda: belt_fix.last_color) if belt_fix is not None else None,

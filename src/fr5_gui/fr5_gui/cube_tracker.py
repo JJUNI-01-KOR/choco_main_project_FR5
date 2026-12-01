@@ -26,6 +26,7 @@ SETTLE_STEP = 1.0       # 직전 값과 이만큼 [%] 이내로 같아야 멈춘
 # 손끝이 가장 낮았던 자세를 집은(놓은) 자세로 본다. 로봇은 집거나 놓은 뒤 곧게 위로 올라간다.
 LOOKBACK_S = 8.0
 SAME_SPOT_MM = 10.0
+DIP_RISE_MM = 30.0      # 이만큼 올라갔다가 다시 내려오면 따로 내려간 것으로 본다 (접근 높이는 80 mm 이상)
 HELD_UP_MM = 11.3       # 집었을 때 큐브 중심이 손끝보다 이만큼 위에 있다 (손끝이 바닥 위 1.2 mm, 큐브 반 12.5 mm)
 
 
@@ -136,15 +137,24 @@ class CubeTracker:
         self.held = self._rel = None
         self.version += 1
 
-    # 지금 자리에서 곧게 오르내린 동안 손끝이 가장 낮았던 자세. 집거나 놓은 자세로 쓴다.
+    # 지금 자리에서 이번에 내려갔던 동안 손끝이 가장 낮았던 자세. 집거나 놓은 자세로 쓴다.
     # 최근 자세를 거꾸로 따라가다가 옆으로 SAME_SPOT_MM 넘게 벗어난 데서 멈춘다.
+    # 같은 자리에 두 번 내려간 경우(재잡기: 내려놓고 → 올라가 손목을 돌려 → 다시 내려가 집기)에는 이번 것만 본다:
+    # 가장 낮았던 데서 DIP_RISE_MM 넘게 올라갔다가 그 전에 다시 낮아지면 앞서 내려갔던 것이므로 거기서 멈춘다.
+    # (12/01 실물: 앞서 내려놓던 자세를 집은 자세로 골라, 재잡기한 글자 R 만 화면에서 85° 돌아가 보였다.)
     def _lowest(self):
         best = self._tcp
+        low = peak = best[2, 3]
         for _, T in reversed(self._trail):
             if np.linalg.norm(T[:2, 3] - self._tcp[:2, 3]) > SAME_SPOT_MM:
                 break
-            if T[2, 3] < best[2, 3]:
-                best = T
+            z = T[2, 3]
+            if peak > low + DIP_RISE_MM and z < peak - DIP_RISE_MM:
+                break
+            if z < low:
+                best, low, peak = T, z, z
+            else:
+                peak = max(peak, z)
         return best
 
     # 집은 자세에서 가장 가까운 큐브를 손에 붙인다. 가까운 큐브가 없으면 모르는 큐브를 만들어 붙인다.

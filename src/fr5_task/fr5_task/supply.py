@@ -268,8 +268,8 @@ class Supply:
         return False
 
     # 집을 자세. 방향은 상자 2 에서 티칭한 P_BOX2_DROP 의 것을 쓰고 손목만 turn 만큼 돌린다.
-    # x, y 에는 BOX2_GRIP_FIX 를 더한다 (12/01). 카메라 보정은 손목 0° 에서만 재서, 이 값이 없으면 손목을 돌릴수록
-    # 큐브가 손가락 폭 방향으로 어긋나 물리고 탑에서 층이 어긋난다 (tools/calib/measure_grip_offset.py).
+    # x, y 에는 미세 보정값 BOX2_GRIP_FIX 를 더한다 (12/01). 지금은 [0, 0] 이라 더해지는 것이 없다:
+    # 손목을 돌리면 집는 중심이 어긋나는지 쟀더니 0.25 mm 로 작았다 (tools/calib/measure_grip_offset.py). 그리퍼를 다시 달면 다시 잰다.
     def pick_pose(self, target, turn):
         pose = self.pts.pose('P_BOX2_DROP')
         fix = self.pts.get('BOX2_GRIP_FIX') or (0.0, 0.0)
