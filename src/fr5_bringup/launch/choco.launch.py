@@ -22,7 +22,7 @@ def generate_launch_description():
         DeclareLaunchArgument('models', default_value=os.path.join(HOME, 'choco_ws', 'models'), description='모델 폴더'),
         DeclareLaunchArgument('venv_python', default_value=os.path.join(HOME, 'venvs', 'choco_yolo', 'bin', 'python'),
                               description='torch 가 든 가상환경 파이썬'),
-        DeclareLaunchArgument('vel_move', default_value='15.0', description='이동 속도 상한 [%]. 0.0 이면 points.yaml 값'),
+        DeclareLaunchArgument('vel_move', default_value='0.0', description='이동 속도 상한 [%]. 0.0 이면 points.yaml 값'),
         DeclareLaunchArgument('gui', default_value='true', description='GUI 를 같이 켤지'),
         SetEnvironmentVariable('PYTHONPATH', os.pathsep.join(p for p in (os.environ.get('PYTHONPATH', ''), sdk) if p)),
 

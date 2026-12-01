@@ -17,7 +17,7 @@
 import time
 from dataclasses import dataclass
 
-from .return_tray import DROP_APPROACH_DZ, DROP_OFFSETS
+from .return_tray import DROP_APPROACH_DZ, DROP_OFFSETS, speed
 from .robot_io import offset_pose
 
 OK = 'OK'
@@ -58,6 +58,10 @@ class ConvArrange:
         self._dropped = 0                 # 상자 2 에 넣은 개수 (놓는 자리 돌려 쓰기)
         self.log = log
 
+    # 구간 속도 [%]. 글자·공급·회수와 같은 속도표(VEL_*)를 쓴다 (return_tray.speed, 12/1)
+    def _v(self, key, slow=False):
+        return speed(self.robot, self.pts, key, slow)
+
     # ---------------------------------------------------------------- 전체
     def pick_and_stack(self, layer, end_at_box=True, want=None):
         """큐브 1개를 벨트 끝에서 집어 탑의 layer 층(1~3)에 놓는다.
@@ -71,14 +75,14 @@ class ConvArrange:
         result = Result(status=OK, layer=layer)
 
         # M2_WAIT_END: 대기 자세에서 도착을 기다린다
-        self.robot.move_point('P_CONV_END_WAIT')
+        self.robot.move_point('P_CONV_END_WAIT', vel=self._v('VEL_CARRY'))
         self.robot.gripper(self.pts.get('GRIP_OPEN_CONV_PCT', self.pts['GRIP_OPEN_PCT']), what='gripper open (벨트 끝)')
         arrived = self.wait_arrived(float(self.pts.get('ARRIVE_TIMEOUT', 15.0)))
         result.arrive_s = time.monotonic() - t0
         if not arrived:
             self.log('도착 신호 없음 → 벨트 정지, 벨트 전체 확인 자세로')
             self.stop_conveyor()
-            self.robot.move_point('P_CONV_CHECK')
+            self.robot.move_point('P_CONV_CHECK', vel=self._v('VEL_CARRY'))
             result.status = LOST
             result.duration_s = time.monotonic() - t0
             return result
@@ -94,7 +98,7 @@ class ConvArrange:
             self.log(f'파지 실패 ({attempt + 1}/{max_retry + 1})')
             self.robot.gripper(self.pts.get('GRIP_OPEN_CONV_PCT', self.pts['GRIP_OPEN_PCT']), what='gripper open (벨트 끝)')
         if not gripped:
-            self.robot.move_point('P_CONV_END_WAIT')
+            self.robot.move_point('P_CONV_END_WAIT', vel=self._v('VEL_CARRY'))
             result.status = GRIP_FAILED
             result.duration_s = time.monotonic() - t0
             return result
@@ -113,7 +117,7 @@ class ConvArrange:
         self._place_on_stack(layer)
 
         if end_at_box:
-            self.robot.move_point('P_SCAN_BOX2_0')   # 여기서 권오민 파트에 차례를 넘김
+            self.robot.move_point('P_SCAN_BOX2_0', vel=self._v('VEL_RETURN'))   # 여기서 권오민 파트에 차례를 넘김
         result.duration_s = time.monotonic() - t0
         return result
 
@@ -122,7 +126,7 @@ class ConvArrange:
         """멈춘 큐브를 집고, 접근점까지 들어 올린 뒤 파지 여부를 돌려준다."""
         dx = dy = drz = 0.0
         if self.correct_pick is not None:
-            self.robot.move_point('P_CONV_END_WAIT')   # 카메라가 큐브를 보는 자세
+            self.robot.move_point('P_CONV_END_WAIT', vel=self._v('VEL_CARRY'))   # 카메라가 큐브를 보는 자세
             fix = self.correct_pick()
             if fix is not None:
                 dx, dy, drz = fix
@@ -133,10 +137,10 @@ class ConvArrange:
         above = offset_pose(self.pts.pose('P_CONV_PICKUP'), dx, dy, 0.0, drz)
         pick = offset_pose(self.pts.pose('P_CONV_END_PICK'), dx, dy, 0.0, drz)
 
-        self.robot.movel(above, what='P_CONV_PICKUP')
-        self.robot.movel(pick, vel=self.robot.vel_pick, what='P_CONV_END_PICK')
+        self.robot.movel(above, vel=self._v('VEL_APPROACH'), what='P_CONV_PICKUP')
+        self.robot.movel(pick, vel=self._v('VEL_PICK_DOWN', slow=True), what='P_CONV_END_PICK')
         self.robot.close_grip()
-        self.robot.movel(above, vel=self.robot.vel_pick, what='P_CONV_PICKUP (들기)')
+        self.robot.movel(above, vel=self._v('VEL_LIFT', slow=True), what='P_CONV_PICKUP (들기)')
         return self.robot.grip_ok()
 
     # ---------------------------------------------------------------- 상자 2 에 넣기
@@ -157,11 +161,11 @@ class ConvArrange:
         drop = offset_pose(base, dx, dy, float(self.pts.get('BOX2_DROP_RAISE', 30.0)))
 
         if self.pts.get('P_STACK2_VIA') is not None:
-            self.robot.move_point('P_STACK2_VIA')
-        self.robot.movel(above, what='상자 2 위')
-        self.robot.movel(drop, vel=self.robot.vel_pick, what='상자 2 놓는 높이')
+            self.robot.move_point('P_STACK2_VIA', vel=self._v('VEL_CARRY'))
+        self.robot.movel(above, vel=self._v('VEL_CARRY'), what='상자 2 위')
+        self.robot.movel(drop, vel=self._v('VEL_PLACE_DOWN', slow=True), what='상자 2 놓는 높이')
         self.robot.open()
-        self.robot.movel(above, vel=self.robot.vel_pick, what='상자 2 위 (후퇴)')
+        self.robot.movel(above, vel=self._v('VEL_PLACE_UP', slow=True), what='상자 2 위 (후퇴)')
 
     # ---------------------------------------------------------------- 쌓기
     def stack_pose(self, layer):
@@ -205,8 +209,8 @@ class ConvArrange:
 
         # 벨트 끝에서 판 2 까지는 손목이 크게 돌아서 직선 이동(MoveL)이 관절 한계에 걸린다 (11/24)
         if self.pts.get('P_STACK2_VIA') is not None:
-            self.robot.move_point('P_STACK2_VIA')
-        self.robot.movel(above, what='P_STACK2_PICKUP')
+            self.robot.move_point('P_STACK2_VIA', vel=self._v('VEL_CARRY'))
+        self.robot.movel(above, vel=self._v('VEL_CARRY'), what='P_STACK2_PICKUP')
 
         # 2층부터는 아래 큐브 윗면을 다시 찍어 중심과 회전을 맞춘다
         if layer >= 2 and self.correct_stack is not None:
@@ -216,11 +220,11 @@ class ConvArrange:
                 self.log(f'{layer}층 정렬 보정: dx {dx:.1f}, dy {dy:.1f}, 회전 {drz:.1f}°')
                 above = offset_pose(above, dx, dy, 0.0, drz)
                 place = offset_pose(place, dx, dy, 0.0, drz)
-                self.robot.movel(above, what='P_STACK2_PICKUP (보정)')
+                self.robot.movel(above, vel=self._v('VEL_APPROACH'), what='P_STACK2_PICKUP (보정)')
 
-        self.robot.movel(place, vel=self.robot.vel_pick, what=f'P_STACK2 {layer}층')
+        self.robot.movel(place, vel=self._v('VEL_PLACE_DOWN', slow=True), what=f'P_STACK2 {layer}층')
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))   # 천천히 연다
-        self.robot.movel(above, vel=self.robot.vel_pick, what='P_STACK2_PICKUP (후퇴)')
+        self.robot.movel(above, vel=self._v('VEL_PLACE_UP', slow=True), what='P_STACK2_PICKUP (후퇴)')
         self._measure_tower(layer)
 
     # ---------------------------------------------------------------- 검증
