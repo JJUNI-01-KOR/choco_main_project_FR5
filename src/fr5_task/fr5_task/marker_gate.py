@@ -11,6 +11,8 @@
 """
 import time
 
+from .return_tray import speed
+
 NO_MARKER = 'NO_MARKER'
 VIEW_POINT = 'P_MARKER_ALL'
 SETTLE_S = 0.5
@@ -34,5 +36,5 @@ class MarkerGate:
             self.log(f'[마커] 상자 {box} 의 마커 {marker} 를 못 찾음 ({what}) → 상자로 가지 않음')
             return False
         self.log(f'[마커] 마커 {marker} 확인 → 상자 {box} 스캔 자세로')
-        self.robot.move_point(f'P_SCAN_BOX{box}_0')
+        self.robot.move_point(f'P_SCAN_BOX{box}_0', vel=speed(self.robot, self.pts, 'VEL_RETURN'))
         return True

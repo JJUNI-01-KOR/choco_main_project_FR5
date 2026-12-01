@@ -28,6 +28,7 @@ from .letter_place import LetterPlace
 from .marker_gate import NO_MARKER
 from .return_tray import OK, ReturnTray
 from .return_tray import Result as ReturnResult
+from .return_tray import speed
 from .supply import Result as SupplyResult
 from .supply import Supply
 
@@ -130,7 +131,7 @@ class Parts:
                 return drop_fixed()
             # 벨트 끝 → 판 2 위(관절 이동) → 상자 2 스캔 자세에서 큐브를 든 채 찍고 빈 곳에 놓는다
             if self.pts.get('P_STACK2_VIA') is not None:
-                self.robot.move_point('P_STACK2_VIA')
+                self.robot.move_point('P_STACK2_VIA', vel=speed(self.robot, self.pts, 'VEL_CARRY'))
             status = ReturnTray(self.robot, self.pts, log=self.log).drop_held_in_box2(self.look_box2)
             if status != OK:
                 self.log(f'상자 2 빈 곳을 못 찾음 ({status}) → 고정 자리에 놓는다')

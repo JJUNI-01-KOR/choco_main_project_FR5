@@ -23,6 +23,7 @@ from .letter_layout import plate_to_base
 from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
 from .letter_pose import angle_diff, check_fingers_across_row, plan_options, spot_variants
 from .letter_select import BLOCKED, Candidate, choose, open_faces
+from .return_tray import speed
 from .robot_io import offset_pose
 from .supply import CUBE_CENTER_Z, inside_box
 
@@ -91,7 +92,7 @@ class LetterPick:
     def scan(self, point='P_SCAN_BOX1_0'):
         """한 스캔 자세에서 찍어 Candidate(로봇 좌표) 목록을 만든다. 카메라에서 답이 없으면 None."""
         A, T = self._calibration()
-        self.robot.move_point(point)
+        self.robot.move_point(point, vel=speed(self.robot, self.pts, 'VEL_RETURN'))
         time.sleep(0 if self.robot.dry_run else SETTLE_S)
         tcp = self.robot.tcp_pose()
         self.scan_rz = tcp[5]
@@ -292,5 +293,5 @@ class LetterPick:
         above = offset_pose(down, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
         self.robot.movel(down, vel=self.robot.vel_pick, what='제자리에 내려놓기')
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
-        self.robot.movel(above, vel=self.robot.vel_pick, what='위로')
+        self.robot.movel(above, vel=self.pts.get('VEL_PLACE_UP', self.robot.vel_pick), what='위로')
         return res
