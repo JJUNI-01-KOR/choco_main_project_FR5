@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # 상자 2 스캔 자세의 카메라 → 로봇 변환을 잰다 (권오민, 11/25).
 #
-# 로봇이 큐브 하나를 자기가 아는 자리 네 곳에 차례로 옮겨 놓고, 그때마다 P_SCAN_BOX2_0 에서 찍는다.
+# 로봇이 큐브 하나를 자기가 아는 자리 다섯 곳에 차례로 옮겨 놓고, 그때마다 P_SCAN_BOX2_0 에서 찍는다.
 # 화면에서 본 큐브 위치와 로봇이 놓은 위치를 맞춰 BOX2_CAM_A, BOX2_CAM_T 를 구한다 (fr5_task/cam_map.py).
 # 이어서 큐브를 20° 돌려 놓고 찍어 손목 회전 방향(GRIP_TURN_SIGN)을 확인한다.
 # 손가락이 벌어지는 방향(GRIP_AXIS_DEG)은 로봇이 x 방향으로 움직이는 것을 보고 사람이 답한다.
 #
 # 준비: 상자 2 를 비운다 (큐브는 하나만 쓴다). 벨트는 멈춘 상태.
-# 큐브를 놓는 자리는 P_BOX2_DROP 에서 상자 안쪽으로 90 mm 들어간 점과 그 옆 50 mm 점들이다 (11/25 회수에서 쓴 쪽).
+# 큐브를 놓는 자리는 상자 가운데(P_BOX2_DROP 에서 x, y 로 -100 mm)와, 거기서 상자 전체로 퍼진 점들이다 (STEPS).
 #
 #   cd ~/choco_ws && source install/setup.bash
 #   export PYTHONPATH=$PYTHONPATH:$HOME/fairino_course
@@ -29,17 +29,32 @@ sys.path.insert(0, os.path.join(WS, 'tools', 'vision'))
 from fr5_task import cam_map                                        # noqa: E402
 from fr5_task.points import Points                                  # noqa: E402
 from fr5_task.robot_io import RobotIO, offset_pose                  # noqa: E402
+from fr5_task.supply import inside_box                              # noqa: E402
 from fr5_vision.box_scan import merge_frames                        # noqa: E402
 from fr5_vision.color_detector import HSV_BOX, detect_colors       # noqa: E402
 
 SRC_YAML = os.path.join(WS, 'src', 'fr5_task', 'config', 'points.yaml')
 SAVE_DIR = os.path.join(WS, 'records', 'calib_box2')
 STAMP = time.strftime('%m/%d')
-FIRST = (-90.0, 0.0)                    # 첫 자리: P_BOX2_DROP 에서 (dx, dy) [mm]
-STEPS = [(0.0, 0.0), (-50.0, 0.0), (-50.0, -50.0), (0.0, -50.0)]    # 첫 자리에서 옮길 양. 모두 상자 안쪽이다
+FIRST = (-100.0, -100.0)                # 첫 자리: P_BOX2_DROP 에서 (dx, dy) [mm]. 상자 가운데 (손으로 큐브를 놓는 곳, 12/01)
+# 첫 자리에서 옮길 양. 모두 상자 안쪽이고 벽에서 30 mm 넘게 떨어져 있다.
+# 12/01 넓힘: 전에는 구석 50 × 50 mm 에서만 재서 먼 모서리에서 몇 mm 틀렸다 (0.5 mm 오차가 반대편에서 2 mm 넘게 벌어짐).
+# 지금은 가운데 한 점과 180 × 200 mm 네 귀퉁이다. 마지막 자리에서 회전 방향을 본다.
+STEPS = [(0.0, 0.0), (10.0, 100.0), (-90.0, 100.0), (-90.0, -100.0), (90.0, -100.0)]
 LIFT = 40.0                             # 손목을 돌릴 때 올리는 높이 (큐브 윗면보다 위)
 TURN_TEST = 20.0                        # 회전 방향을 볼 때 돌리는 각도
 FRAMES = 7
+BOX_TOL_MM = 30.0                       # 상자 밖 검출을 거를 때의 여유. 지금 변환이 몇 mm 틀려도 상자 안 큐브는 남는다
+
+
+# 카메라가 본 큐브가 상자 2 안인지 가리는 함수를 만든다 (12/01).
+# 스캔 높이가 올라가 상자 밖 책상이 화면에 들어오면서 책상 면이 보라로 잡혀 "큐브 2개" 로 멈췄다.
+# 지금 points.yaml 의 변환과 모서리 값으로 대략 가린다. 값이 비어 있으면 None (거르지 않음).
+def box_filter(pts, scan):
+    A, T, corners = pts.get('BOX2_CAM_A'), pts.get('BOX2_CAM_T'), pts.get('BOX2_CORNER_CUBES')
+    if not (A and T and corners):
+        return None
+    return lambda c: inside_box(*cam_map.to_base((c.x, c.y), scan[:2], A, T), corners, tol=BOX_TOL_MM)
 
 
 # D435 를 열고 한 번에 여러 장을 찍어 큐브를 찾는다.
@@ -49,10 +64,11 @@ class Camera:
         self.grab = grab
         self.pipe, self.align, self.meta = open_camera(*AREA_CAMERA['box'], False)
         self.K = np.array(self.meta['K'])
+        self.keep = None                    # 상자 안인지 가리는 함수 (box_filter). None 이면 거르지 않는다
         for _ in range(30):                 # 노출이 자리 잡을 때까지 버린다
             self.pipe.wait_for_frames()
 
-    # 큐브가 정확히 하나 보이면 (x, y, yaw) [카메라 기준 mm, deg] 를 돌려준다. 아니면 None.
+    # 상자 안의 큐브가 정확히 하나 보이면 (x, y, yaw) [카메라 기준 mm, deg] 를 돌려준다. 아니면 None.
     def measure(self, tag):
         import cv2
         time.sleep(0.5)                     # 로봇이 멈춘 뒤 흔들림이 가라앉을 시간
@@ -68,6 +84,11 @@ class Camera:
         path = os.path.join(SAVE_DIR, time.strftime(f'%m%d_%H%M%S_{tag}.png'))
         cv2.imwrite(path, last)
         cubes = merge_frames(frames)
+        if self.keep is not None:
+            inside = [c for c in cubes if self.keep(c)]
+            if len(inside) < len(cubes):
+                print(f'  상자 밖에서 보인 {len(cubes) - len(inside)}개는 무시함')
+            cubes = inside
         if len(cubes) != 1:
             print(f'  !! 큐브가 {len(cubes)}개 보인다 (하나만 있어야 한다). 사진: {path}')
             return None
@@ -136,6 +157,7 @@ def main():
         if args.dry:
             scan = [-236.4, -489.8, 355.2, -2.5, 0.8, -178.9]
         print(f'스캔 자세 TCP: ({scan[0]:.1f}, {scan[1]:.1f}, {scan[2]:.1f}), rz {scan[5]:.1f}°')
+        cam.keep = box_filter(pts, scan)
 
         # 2) 첫 자리에 큐브를 정확히 놓는다: 한 번 물어 한 축을 맞추고, 90° 돌려 다시 물어 다른 축을 맞춘다
         spot = spots[0]
