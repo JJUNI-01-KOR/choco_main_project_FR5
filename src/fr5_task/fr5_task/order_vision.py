@@ -16,7 +16,7 @@ import os
 import time
 
 SIZE = (848, 480)                               # 벨트 끝 기준 픽셀·상자 2 변환이 이 크기로 잰 값이다
-PROFILES = [(848, 480, 15), (848, 480, 30)]
+PROFILES = [(848, 480, 30), (848, 480, 15)]      # USB 3.0 에 꽂아 30 fps (12/01). 안 열리면 15 fps
 SETTLE_FRAMES = 30                              # 노출 방식을 바꾼 뒤 버리는 장수
 FRAMES = 7                                      # 한 번 판정에 쓰는 장수
 
@@ -145,6 +145,36 @@ class Vision:
         self.log(f'탑: 꼭대기 {res["top"]:.0f} mm, 판 {res["plate"]:.0f} mm → 높이 {res["height"]:.0f} mm')
         return res['height']
 
+    def stack_fixer(self):
+        """ConvArrange 의 correct_stack 으로 넣을 함수를 만든다 (12/01).
+
+        큐브를 쥔 채 P_STACK2_PICKUP 에서 아래 큐브 윗면을 찍어 (dx, dy, drz) 를 돌려준다. 못 보면 None.
+        회전은 색(채도)으로 윗면 테두리를 잡으므로 색 큐브용 고정 노출로 찍는다.
+        """
+        from fr5_vision.stack_height import stack_top
+        from .stack_fix import stack_fix
+        np, pts, log = self.np, self.pts, self.log
+        roi = tuple(pts.get('STACK_DEPTH_ROI', [150, 120, 848, 480]))
+
+        def correct_stack(layer):
+            try:
+                self._exposure(fixed=True)
+                self._flush()
+                frames, bgr = [], None
+                for _ in range(FRAMES):
+                    bgr, depth = self.cam.grab()
+                    frames.append(np.where(depth > 0, depth * 1000.0, np.nan))   # m → mm, 0 = 값 없음
+                top = stack_top(np.nanmedian(np.stack(frames), axis=0), self.K, bgr=bgr, roi=roi)
+            except Exception as e:      # 카메라 오류로 주문 전체가 죽지 않게 한다 (못 보면 티칭값으로 놓는다)
+                log(f'{layer}층 보정 찍기 실패: {e}')
+                return None
+            if top is not None:
+                log(f'{layer}층 아래 윗면 ({top["by"]}): 중심 ({top["center_mm"][0]:.1f}, {top["center_mm"][1]:.1f}) mm, '
+                    f'회전 {top["yaw"]:.1f}°, 높이 {top["height"]:.0f} mm')
+            return stack_fix(top, layer, pts, log=log)
+
+        return correct_stack
+
     # ---------------------------------------------------------------- 벨트 끝
     def belt_fixer(self):
         """ConvArrange 의 correct_pick 으로 넣을 함수를 만든다. 부르고 나면 .last_color 에 색 이름이 있다."""
@@ -203,6 +233,11 @@ class FakeVision:
     def stack_height(self):
         self.layers = getattr(self, 'layers', 0) + 1     # 부를 때마다 한 층 더 쌓인 것으로 친다
         return 25.0 * self.layers + 1.0
+
+    def stack_fixer(self):
+        def correct_stack(layer):
+            return 0.0, 0.0, 0.0
+        return correct_stack
 
     def belt_fixer(self):
         def belt_fix():

@@ -74,6 +74,8 @@ class StackTest(Node):
 def make_corrector(node, pts, log):
     """use_camera:=true 면 벨트 끝 보정 함수를 만든다. 아니면 None (티칭값만 사용).
 
+    돌려주는 함수의 .stack_fix 는 탑 정렬 보정(correct_stack, 12/01)이다. STACK_FIX 가 false 면 None.
+
     단독 시험용으로 여기서 D435 를 직접 연다. 전체 시스템에서는 vision_node 가 맡는다.
     """
     if not node.get_parameter('use_camera').value:
@@ -83,10 +85,13 @@ def make_corrector(node, pts, log):
     from fr5_vision.color_detector import HSV_SETS
     from fr5_vision.conv_end_locator import correct, cube_color, find_cube
 
-    pipe = rs.pipeline()
-    cfg = rs.config()
-    cfg.enable_stream(rs.stream.color, 848, 480, rs.format.bgr8, 30)
-    profile = pipe.start(cfg)
+    # 색 + depth(탑 정렬 보정용, 12/01). 주문 흐름(order_vision)과 같은 도우미·같은 설정 순서로 연다
+    # USB 3.0 에 꽂아 30 fps 로 연다 (12/01). 30 fps 로 프레임이 안 오면(USB 2.0) 15 fps 로 내려간다
+    from fr5_vision.d435 import D435
+    cam = D435(profiles=[(848, 480, 30), (848, 480, 15)], log=log)
+    pipe, align, K = cam.pipe, cam.align, cam.K
+    depth_scale = cam.scale * 1000.0        # 값 → mm
+    profile = pipe.get_active_profile()
     # 색 범위(HSV_SETS['conv'])는 고정 노출·화이트밸런스로 잰 값이라 카메라도 같은 값으로 고정한다 (11/24)
     sensor = profile.get_device().first_color_sensor()
     sensor.set_option(rs.option.enable_auto_exposure, 0)
@@ -120,6 +125,31 @@ def make_corrector(node, pts, log):
         return dx, dy, drz
 
     correct_pick.last_color = None
+
+    def correct_stack(layer):
+        from fr5_vision.stack_height import stack_top
+        from .stack_fix import stack_fix
+        try:
+            time.sleep(0.3)
+            for _ in range(10):
+                pipe.wait_for_frames()
+            frames, img = [], None
+            for _ in range(7):
+                fr = align.process(pipe.wait_for_frames())
+                img = np.asanyarray(fr.get_color_frame().get_data())
+                d = np.asanyarray(fr.get_depth_frame().get_data()).astype(np.float32) * depth_scale
+                frames.append(np.where(d > 0, d, np.nan))
+            roi = tuple(pts.get('STACK_DEPTH_ROI', [150, 120, 848, 480]))
+            top = stack_top(np.nanmedian(np.stack(frames), axis=0), K, bgr=img, roi=roi)
+        except Exception as e:      # 큐브를 쥔 채 죽지 않게: 못 찍으면 티칭값으로 놓는다
+            log(f'{layer}층 보정 찍기 실패: {e}')
+            return None
+        if top is not None:
+            log(f'{layer}층 아래 윗면 ({top["by"]}): 중심 ({top["center_mm"][0]:.1f}, {top["center_mm"][1]:.1f}) mm, '
+                f'회전 {top["yaw"]:.1f}°, 높이 {top["height"]:.0f} mm')
+        return stack_fix(top, layer, pts, log=log)
+
+    correct_pick.stack_fix = correct_stack if pts.get('STACK_FIX', True) else None
     return correct_pick
 
 
@@ -141,6 +171,7 @@ def run(node):
     arrange = ConvArrange(robot, pts, wait_arrived=node.wait_arrived,
                           stop_conveyor=lambda: node.conveyor('X'),
                           correct_pick=corrector,
+                          correct_stack=getattr(corrector, 'stack_fix', None),
                           read_color=(lambda: corrector.last_color) if corrector is not None else None,
                           log=log)
 

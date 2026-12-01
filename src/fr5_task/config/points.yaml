@@ -104,6 +104,14 @@ mode2:
   P_STACK2_PICKUP: {p: [-661.295, -176.677, 251.112, 0.0, 0.0, -177.344], user: 0}   # 탑 위 접근점  (12/01 rx, ry 0 으로. 전 0.960, -0.624)
   P_STACK2_VIA: {j: [6.113, -64.878, 68.932, -94.022, -89.850, -86.538]}   # P_STACK2_PICKUP 과 같은 자세의 관절값. 벨트 → 판 2 큰 이동은 MoveJ (11/24)  (12/01 rx, ry 0 자세로 다시 계산. 전 [5.761, -65.391, 69.868, -95.119, -88.925, -86.891])
   STACK_PITCH: 24
+  # 탑 정렬 보정 correct_stack (12/01, fr5_task/stack_fix.py). 2층부터 P_STACK2_PICKUP 에서 아래 큐브 윗면을 찍어 놓을 자리를 옮긴다
+  STACK_FIX: true    # false 면 보정 안 함 (티칭값 그대로)
+  STACK_CAM_A: [[-1.0082, -0.0684], [-0.0803, 0.9878]]   # 카메라 [x, y] → base [X, Y]. BOX2_CAM_A 를 rz 90 → -177.344 로 돌린 값 (계산값, 실물 확인은 measure_stack_ref.py)
+  STACK_REF_CAM_MM: [40.8, 64.7]   # 그리퍼가 P_STACK2 에 놓은 큐브 윗면 중심 (카메라 mm). 11/30 1~3층 기록 평균 (층마다 ±0.9 mm)
+  STACK_REF_YAW_IMG: 0.0           # 그 큐브의 그림 기준 회전 (11/30 1·2층 0°)
+  STACK_FIX_USE_YAW: true          # 회전 보정. 부호가 반대로 보이면 false 로 끄고 measure_stack_ref.py 로 확인
+  STACK_FIX_MAX_MM: 8              # 이보다 크면 탑이 밀렸거나 잘못 본 것으로 보고 보정 안 함
+  STACK_FIX_MAX_DEG: 10
   P_SCAN_PLATE2: {j: [0.175, -60.298, 64.243, -94.481, -88.868, -92.477]}
   P_BOX2_DROP: {p: [-103.294, -436.158, 7.961, 0, 0, -178.850], user: 0}   # 안 쓰는 큐브 떨어뜨리는 점 (11/24)
   # 상자 2 안쪽 모서리 네 곳에 붙인 큐브 중심 (base mm). 회수 때 넓은 빈 곳을 찾는 범위 (return_tray.widest_spots)
