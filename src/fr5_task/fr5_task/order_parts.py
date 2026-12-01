@@ -80,7 +80,7 @@ class _PlaceSteps:
 class Parts:
     def __init__(self, robot, points, picker=None, letter_scan=None, box_detect=None, pusher=None,
                  belt_fix=None, start_belt=None, stop_belt=None, wait_arrived=None, marker_gate=None, log=print,
-                 measure_stack=None):
+                 measure_stack=None, correct_stack=None):
         self.robot = robot
         self.pts = points
         self.picker = picker
@@ -96,7 +96,7 @@ class Parts:
         self.conv = ConvArrange(robot, points, wait_arrived=wait_arrived or (lambda timeout: False),
                                 stop_conveyor=stop_belt, correct_pick=belt_fix,
                                 read_color=(lambda: belt_fix.last_color) if belt_fix is not None else None,
-                                log=log, measure_stack=measure_stack)
+                                log=log, measure_stack=measure_stack, correct_stack=correct_stack)
         self.supplier = None
         if box_detect is not None:
             def detect():

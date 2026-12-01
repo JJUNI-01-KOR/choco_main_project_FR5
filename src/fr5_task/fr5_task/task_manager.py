@@ -212,7 +212,8 @@ def build(node, pts, robot, log, need_letters):
     parts = Parts(robot, pts, marker_gate=gate, picker=picker, letter_scan=letter_scan, box_detect=vision.box2, pusher=pusher,
                   belt_fix=vision.belt_fixer(),
                   start_belt=start_belt, stop_belt=lambda: node.conveyor('X'),
-                  wait_arrived=wait, log=log, measure_stack=vision.stack_height if get('stack_depth') else None)
+                  wait_arrived=wait, log=log, measure_stack=vision.stack_height if get('stack_depth') else None,
+                  correct_stack=vision.stack_fixer() if pts.get('STACK_FIX', True) else None)
     return parts, vision
 
 
