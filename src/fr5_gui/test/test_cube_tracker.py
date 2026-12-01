@@ -198,3 +198,56 @@ def test_grab_on_a_stack_takes_the_top_cube():
                          {'label': 'blue', 'x': 0, 'y': 0, 'z': 37.5, 'yaw': 0}])
     t.update(tcp(0, 0, 26.2, 0), 80.0)                  # 위 큐브를 집는 높이 (손끝이 아래 큐브 윗면 위 1.2)
     assert t.grip_result(True).label == 'blue'
+
+
+def yaw_of(T):
+    return float(np.degrees(np.arctan2(T[1, 0], T[0, 0])))
+
+
+# 재잡기(12/01 실물, 글자 R): 같은 자리에 두 번 내려간다. 한 번은 큐브를 내려놓으러(손목 91°), 한 번은 다시 집으러(손목 6°).
+# 다시 집을 때의 자세를 집은 자세로 봐야 한다. 앞서 내려놓던 자세가 조금 더 낮았어도 그것을 고르면 안 된다
+# (고르면 큐브가 두 손목 각도의 차이만큼 돌아간 채 손에 붙는다: 화면에서 R 만 누워 보였다).
+@pytest.mark.parametrize('first_lower', [0.0, 0.05, 0.3])
+def test_regrasp_at_same_spot_keeps_cube_orientation(first_lower):
+    t = CubeTracker(ok_range=(55, 60), areas=AREAS)
+    t.set_scan('box1', [{'label': 'R', 'x': 140, 'y': -520, 'z': 11, 'yaw': 85}])
+    now = [0.0]
+
+    def go(x, y, z, rz, pct, n=3):
+        for _ in range(n):
+            now[0] += 0.2
+            t.update(tcp(x, y, z, rz), pct, now=now[0])
+
+    go(140, -520, 80, 86.5, 80); go(140, -520, 0, 86.5, 80); go(140, -520, 0, 86.5, 57); go(140, -520, 80, 86.5, 57)
+    assert t.held is not None and t.held.label == 'R'
+    # 재잡기 자리에 손목 91.1° 로 내려놓고 올라간다
+    go(-540, 14, 250, 91.1, 57); go(-540, 14, -3 - first_lower, 91.1, 57); go(-540, 14, -3 - first_lower, 91.1, 80)
+    go(-540, 14, 250, 91.1, 80)
+    assert t.held is None
+    placed = yaw_of(next(c for c in t.cubes if c.label == 'R').T)
+    # 손목을 5.7° 로 돌려 같은 자리로 다시 내려가 집는다 (8초 안)
+    go(-540, 14, 250, 5.7, 80); go(-540, 14, -3, 5.7, 80); go(-540, 14, -3, 5.7, 57); go(-540, 14, 80, 5.7, 57)
+    assert t.held is not None and t.held.label == 'R'
+    assert yaw_of(t.held.T) == pytest.approx(placed, abs=0.01)          # 집었다고 큐브가 돌지 않는다
+    # 판 위 자리에 손목 91.1° 로 놓는다: 큐브는 손목이 돈 만큼(85.4°)만 더 돈다
+    go(-611, 118, 250, 91.1, 57); go(-611, 118, -3, 91.1, 57); go(-611, 118, -3, 91.1, 80); go(-611, 118, 250, 91.1, 80)
+    final = yaw_of(next(c for c in t.cubes if c.label == 'R').T)
+    assert (final - (placed + 85.4) + 180.0) % 360.0 - 180.0 == pytest.approx(0.0, abs=0.01)
+
+
+# 집은 자리에 그대로 도로 내려놓을 때(집었다가 제자리에 놓기)도 놓인 자리는 놓을 때의 자세다.
+def test_put_back_at_same_spot_uses_the_release_pose():
+    t = tracker()
+    now = [0.0]
+
+    def go(x, y, z, rz, pct, n=3):
+        for _ in range(n):
+            now[0] += 0.2
+            t.update(tcp(x, y, z, rz), pct, now=now[0])
+
+    go(100, -500, 80, 0, 80); go(100, -500, -0.3, 0, 80); go(100, -500, -0.3, 0, 57); go(100, -500, 80, 0, 57)
+    before = yaw_of(t.held.T)
+    go(100, -500, 80, 40, 57); go(100, -500, 0, 40, 57); go(100, -500, 0, 40, 80); go(100, -500, 80, 40, 80)
+    cube = next(c for c in t.cubes if c.label == 'R')
+    assert yaw_of(cube.T) == pytest.approx(before + 40.0, abs=0.01)     # 쥐고 40° 돌려 놓았으면 큐브도 40° 돈다
+
