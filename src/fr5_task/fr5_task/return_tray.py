@@ -388,7 +388,7 @@ class ReturnTray:
                 result.status = GRIP_FAILED
                 result.failed_layer = item.key
                 break
-            status = self._drop(item, n)
+            status = self._drop(item, n, last=(n == len(items) - 1))
             if status != OK:
                 self.log(f'{item.name}을 놓을 수 없어 제자리에 도로 놓음 ({status}) → 회수 중단')
                 result.status = status
@@ -421,7 +421,7 @@ class ReturnTray:
     # P_STACK2_PICKUP 과 P_BOX2_DROP 은 손목 방향이 거의 같아서 (rz -177°, -179°) 직선으로 오간다.
     # item.replan 이 있으면 놓기 전에 상자를 다시 찍어 자리를 새로 정한다. 자리가 없으면 제자리에 도로 놓는다.
     # 반환: OK, NO_SPACE, NO_VISION.
-    def _drop(self, item, n):
+    def _drop(self, item, n, last=False):
         if item.via_drop is not None:
             self.robot.move_point(item.via_drop, vel=self._v('VEL_CARRY'))
         drop = item.drop
@@ -436,7 +436,7 @@ class ReturnTray:
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
         self._placed.append((drop[0], drop[1]))
         self.robot.movel(above, vel=self._v('VEL_PLACE_UP'), what=f'놓을 자리 {n + 1} 위 (후퇴)')
-        if item.via_pick is None:
+        if item.via_pick is None and not last:   # 마지막 큐브면 탑 위로 돌아가지 않는다 (12/01)
             self.robot.movel(item.above, vel=self._v('VEL_RETURN'), what=f'{item.name} 위 (복귀)')
         return OK
 
