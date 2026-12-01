@@ -107,7 +107,7 @@ mode2:
   # 탑 정렬 보정 correct_stack (12/01, fr5_task/stack_fix.py). 2층부터 P_STACK2_PICKUP 에서 아래 큐브 윗면을 찍어 놓을 자리를 옮긴다
   STACK_FIX: true    # false 면 보정 안 함 (티칭값 그대로)
   STACK_CAM_A: [[-1.0082, -0.0684], [-0.0803, 0.9878]]   # 카메라 [x, y] → base [X, Y]. BOX2_CAM_A 를 rz 90 → -177.344 로 돌린 값 (계산값, 실물 확인은 measure_stack_ref.py)
-  STACK_REF_CAM_MM: [40.8, 64.7]   # 그리퍼가 P_STACK2 에 놓은 큐브 윗면 중심 (카메라 mm). 11/30 1~3층 기록 평균 (층마다 ±0.9 mm)
+  STACK_REF_CAM_MM: [45.2, 61.4]   # 그리퍼가 P_STACK2 에 놓은 큐브 윗면 중심 (카메라 mm). 12/01 실물 2회 실측 (45.2, 61.4) / (45.2, 61.2). 11/30 기록 평균 [40.8, 64.7] 은 5.6 mm 틀렸음
   STACK_REF_YAW_IMG: 0.0           # 그 큐브의 그림 기준 회전 (11/30 1·2층 0°)
   STACK_FIX_USE_YAW: true          # 회전 보정. 부호가 반대로 보이면 false 로 끄고 measure_stack_ref.py 로 확인
   STACK_FIX_MAX_MM: 8              # 이보다 크면 탑이 밀렸거나 잘못 본 것으로 보고 보정 안 함
