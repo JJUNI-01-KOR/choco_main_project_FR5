@@ -53,6 +53,11 @@ def make(tmp_path, scenes, **kw):
     return LetterPick(robot, pts, detect, log=lines.append), robot, pts, lines
 
 
+def small_wrist_turn(robot, pts):
+    """스캔 손목을 집는 각도 근처로 둔다 (접근이 직선 이동이 되게). TCP 위치는 (0, 0) 그대로."""
+    robot.tcp_pose = lambda: [0.0, 0.0, 0.0, 0.0, 0.0, float(pts['PLACE_RZ_DEG'])]
+
+
 def moves(lines):
     """dry_run 로그에서 직선 이동(MoveL) 자세 [x, y, z, rx, ry, rz] 목록. 로그는 '[dry_run] <이름>: P[...] vel'."""
     out = []
@@ -73,6 +78,7 @@ def test_refuses_to_move_without_calibration(tmp_path):
 def test_direct_pick_goes_to_converted_position_with_up_down_grip(tmp_path):
     # 글자 위쪽이 사진 위(-90°): 큐브 y축(90°) 방향이 위·아래라서 ok90 이 열려 있어야 바로 집는다
     pick, robot, pts, lines = make(tmp_path, [[seen('E', 10.0, 20.0, up=-90.0, yaw=0.0, ok0=False, ok90=True)]])
+    small_wrist_turn(robot, pts)
     res = pick.pick({'E': 1})
     assert res.ok and res.kind == 'DIRECT' and not res.regrasped
     m = moves(lines)
@@ -189,6 +195,7 @@ def test_does_not_move_to_other_scan_poses(tmp_path):
 
 def test_pick_and_put_back_returns_cube_to_same_spot(tmp_path):
     pick, robot, pts, lines = make(tmp_path, [[seen('E', 10.0, 20.0)]])
+    small_wrist_turn(robot, pts)
     res = pick.pick_and_put_back({'E': 1})
     assert res.ok
     m = moves(lines)
@@ -211,6 +218,7 @@ def test_refuses_to_start_if_place_rz_would_close_fingers_along_the_row(tmp_path
 
 def test_pick_segment_speeds_can_be_set_separately(tmp_path):
     pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    small_wrist_turn(robot, pts)
     pts._flat.update(VEL_APPROACH=40, VEL_PICK_DOWN=6, VEL_LIFT=15)
     assert pick.pick({'E': 1}).ok
     speeds = [float(m.group(1)) for line in lines
@@ -243,6 +251,7 @@ def test_failed_second_grasp_stops_instead_of_rescanning(tmp_path):
 def test_opens_wider_before_going_down_to_a_cube(tmp_path):
     # 70% 는 양옆 여유가 2.9mm 라 위치 오차에 손가락 끝이 큐브 윗면에 닿았다 (11/26 실물)
     pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    small_wrist_turn(robot, pts)
     pts._flat['PICK_OPEN_PCT'] = 85
     assert pick.pick({'E': 1}).ok
     first_move = next(i for i, line in enumerate(lines) if ' 위: P[' in line)
@@ -295,6 +304,18 @@ def test_large_wrist_turn_over_the_box_uses_a_joint_move(tmp_path):
     robot.tcp_pose = lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 90.0]                  # 스캔 때 손목 90° → 집는 rz 와 거의 180° 차이
     assert pick.pick({'E': 1}).ok
     assert any('위: IK-MoveJ' in line for line in lines)
+
+
+# 11/30 에 다시 티칭한 스캔 자세는 J6 -87° 라 한쪽으로는 약 80° 만 직선으로 돌 수 있다 → 100° 도 관절 이동
+@pytest.mark.parametrize('turn, joint', [(100.0, True), (-100.0, True), (45.0, False)])
+def test_wrist_turn_over_60_degrees_uses_a_joint_move(tmp_path, turn, joint):
+    pick, robot, pts, lines = make(tmp_path, [[seen('E', 0, 0)]])
+    assert pick.pick({'E': 1}).ok
+    grasp_rz = moves(lines)[-1][5]                  # 집는 손목 각도 (마지막 직선 이동 = 들기)
+    lines.clear()
+    pick.scan_rz = grasp_rz - turn                  # 스캔 때 손목
+    pick._grasp(0.0, 0.0, 2.5, grasp_rz, 'E')
+    assert any('위: IK-MoveJ' in line for line in lines) is joint
 
 
 # 상자 밖의 것(마커를 YOLO 가 글자로 본 것)은 버린다 (11/30 실물: 상자 오른쪽 마커를 E 로 보고 집으려 함).

@@ -34,7 +34,9 @@ GRIP_FAILED = 'GRIP_FAILED'    # 다시 스캔해 가며 재시도했지만 못 
 
 SCAN_POINTS = ['P_SCAN_BOX1_0']
 SETTLE_S = 0.5                 # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
-JOINT_TURN_DEG = 150.0         # 상자에서 손목을 이보다 많이 돌리면 접근점까지 관절 이동 (직선 이동은 J6 가 넘을 수 있음)
+# 상자에서 손목을 이보다 많이 돌리면 접근점까지 관절 이동 (직선 이동은 J6 가 넘을 수 있음).
+# 상자 1 스캔 자세의 J6 가 -87° 라 한쪽 여유가 약 80° 다 (12/1, 150 에서 낮춤). 스캔 자세를 다시 티칭하면 다시 본다
+JOINT_TURN_DEG = 60.0
 
 
 class CalibrationMissing(RuntimeError):
