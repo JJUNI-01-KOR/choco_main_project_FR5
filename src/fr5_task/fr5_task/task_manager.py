@@ -25,7 +25,8 @@ GUI(/task/command)나 실행 인자(order)로 주문을 받아
 
 토픽
   받음: /task/command (TaskCommand), /emergency_stop (Bool, true 정지·false 해제), /conveyor/sensor (Bool)
-  보냄: /task/status (TaskStatus, 0.5초마다), /conveyor/cmd (String, S 가동·X 정지), /joint_states (rad, GUI 로봇 화면용)
+  보냄: /task/status (TaskStatus, 0.5초마다), /conveyor/cmd (String, S 가동·X 정지),
+        /joint_states (j1~j6 rad + gripper %, GUI 로봇 화면용)
 """
 import math
 import os
@@ -87,7 +88,7 @@ class TaskManager(Node):
         self.create_subscription(Bool, '/emergency_stop', self.on_estop, reliable)
         self.create_subscription(Bool, '/conveyor/sensor', self.on_sensor, 10)
         self.create_timer(0.5, self.publish_status)
-        self.create_timer(0.2, self.publish_joints)
+        self.create_timer(0.05, self.publish_joints)    # 12/01 권오민: 0.2 → 0.05. GUI 가 그리퍼 값이 머무는 횟수로 잡힘을 가린다
 
     # ---------------------------------------------------------------- 받기
     def on_command(self, msg):
@@ -138,13 +139,19 @@ class TaskManager(Node):
         self.status_pub.publish(TaskStatus(state=state, done=done, total=total, warning=warning))
 
     # GUI 의 로봇 화면용. 로봇 상태 패킷(별도 수신 스레드가 채운다)에서 읽기만 한다.
+    # 일곱 번째 값 'gripper' 는 그리퍼 위치 [%] (12/01 권오민). GUI 가 이 값으로 손가락을 그리고, 집은 큐브를 손에 붙인다.
     def publish_joints(self):
         sdk = getattr(self.robot, 'robot', None)
         try:
             deg = [float(v) for v in sdk.robot_state_pkg.jt_cur_pos[:6]]
         except Exception:
             return
-        msg = JointState(name=JOINT_NAMES, position=[math.radians(v) for v in deg])
+        msg = JointState(name=list(JOINT_NAMES), position=[math.radians(v) for v in deg])
+        try:
+            msg.name.append('gripper')
+            msg.position.append(float(sdk.robot_state_pkg.gripper_position))
+        except Exception:           # 그리퍼 값이 없으면 관절만 보낸다
+            msg.name, msg.position = list(JOINT_NAMES), msg.position[:6]
         msg.header.stamp = self.get_clock().now().to_msg()
         self.joint_pub.publish(msg)
 

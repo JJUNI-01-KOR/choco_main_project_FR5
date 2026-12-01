@@ -63,3 +63,19 @@ def test_finger_shift_gives_44mm_gap_at_full_open():
     assert np.isclose(2 * finger_shift(100), 44.0)
     assert np.isclose(2 * finger_shift(70), 30.8)           # 집기 전 벌림
     assert finger_shift(150) == finger_shift(100) and finger_shift(-5) == 0.0
+
+
+# 브래킷과 D435 가 URDF(11/24 실측) 치수대로, CAMERA_SIDE 쪽에 붙는다.
+def test_camera_and_bracket_match_urdf_size_and_side():
+    from fr5_gui.gripper_model import CAMERA_SIDE, camera_parts
+    wall, plate, gusset, camera = [tris.reshape(-1, 3) for tris, _ in camera_parts()]
+    size = lambda p: (p.max(axis=0) - p.min(axis=0)).round(3).tolist()      # noqa: E731
+    assert size(wall) == [60.0, 6.0, 74.0]
+    assert size(plate) == [100.0, 68.0, 13.0]
+    assert size(gusset) == [60.0, 44.0, 61.0]
+    assert size(camera) == [88.0, 25.0, 25.0]
+    assert camera[:, 2].min() == 84.0 and camera[:, 2].max() == 109.0       # 가로판 밑, 렌즈 면이 플랜지 아래 109 mm
+    for part in (wall, plate, gusset, camera):
+        assert (part[:, 1] * CAMERA_SIDE > 0).all()                         # 전부 같은 쪽에 붙는다
+    mirrored = camera_parts(side=-CAMERA_SIDE)[3][0].reshape(-1, 3)
+    assert (mirrored[:, 1] * CAMERA_SIDE < 0).all()

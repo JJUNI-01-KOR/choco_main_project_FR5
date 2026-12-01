@@ -18,7 +18,7 @@ import math
 import time
 from dataclasses import dataclass, field
 
-from . import cam_map
+from . import cam_map, gui_report
 from .return_tray import speed
 from .robot_io import offset_pose
 
@@ -31,6 +31,7 @@ SCAN_POINTS = ['P_SCAN_BOX2_0']
 # 벽에 붙은 큐브가 측정 오차로 빠지지 않게 하는 여유다. 상자 1 의 큐브는 120 mm 넘게 떨어져 있어 걸러진다.
 BOX_EDGE_TOL_MM = 15.0
 SETTLE_S = 0.5                  # 로봇이 멈춘 뒤 찍기 전 기다리는 시간
+CUBE_CENTER_Z = 11.3            # 상자 바닥에 놓인 큐브 중심 높이: Z_TRAY_PICK(바닥 위 1.2 mm) 에서 이만큼 위 [mm]. GUI 표시용
 
 
 # 로봇 좌표로 바꾼 큐브 하나. turns 는 잡을 수 있는 축마다 손목을 돌릴 각도 [deg] (작은 것부터).
@@ -85,6 +86,33 @@ def to_target(cube, tcp_xy, A, T, grip_axis, turn_sign):
     return Target(cube.label, x, y, sorted(turns, key=abs), yaw=cam_map.angle_to_base(cube.yaw, A))
 
 
+# 두 각도 사이의 차이 [deg, 0~180].
+def angle_gap(a, b):
+    return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+# 손목 각도 후보 중 스캔 자세 → 집기 → 탑 위 자세로 가며 손목이 가장 덜 도는 것을 고른다 (12/01).
+#   turns    : 잡을 수 있는 축마다의 손목 각도 [deg] (Target.turns). 기준은 ref_rz
+#   ref_rz   : 집는 기준 자세의 rz (P_BOX2_DROP)
+#   scan_rz  : 찍을 때 TCP rz. 모르면(None) 예전처럼 turns 의 첫 번째(가장 작은 각도)를 쓴다
+#   stack_rz : 집은 뒤 갈 자세의 rz (P_STACK2_PICKUP)
+# 그리퍼는 반 바퀴 돌려도 같으므로 후보마다 turn 과 turn + 180° 를 같이 본다.
+# 11/30 부터 스캔(rz 90°)과 집는 기준(rz -179°)이 91° 달라서, 작은 각도만 고르면 손목이 갔다가 되돌아온다.
+# 스캔 자세에서 반 바퀴 가까이 도는 각도는 직선 이동이 J6 한계에 걸리는데 (err 185), 이렇게 고르면 그 각도가 안 나온다.
+def least_turn(turns, ref_rz, scan_rz, stack_rz):
+    if scan_rz is None:
+        return turns[0]
+    best, best_cost = turns[0], None
+    for turn in turns:
+        for cand in (turn, turn + 180.0):
+            cand = (cand + 180.0) % 360.0 - 180.0
+            rz = ref_rz + cand
+            cost = angle_gap(rz, scan_rz) + angle_gap(rz, stack_rz)
+            if best_cost is None or cost < best_cost - 1e-9:
+                best, best_cost = cand, cost
+    return best
+
+
 # (x, y) 가 상자 안인가. corners: 모서리 큐브 중심 네 점 (BOX2_CORNER_CUBES). 값이 없으면 걸러낼 기준이 없어 True.
 def inside_box(x, y, corners, tol=BOX_EDGE_TOL_MM):
     if not corners:
@@ -132,6 +160,9 @@ class Supply:
         self.scan_rz = None     # 마지막으로 찍은 스캔 자세의 TCP rz (밀 때 손목이 덜 도는 쪽을 고른다)
         # 상자 2 테두리 밖의 큐브를 뺄지. dry_run 은 로봇 위치가 가짜(0, 0)라 좌표가 뜻이 없어서 끈다
         self.box_filter = not robot.dry_run
+        # 손목이 덜 도는 각도를 고를지 (least_turn). dry_run 은 스캔 때의 rz 가 가짜라 끈다 (가장 작은 각도를 쓴다)
+        self.turn_by_path = not robot.dry_run
+        gui_report.start()      # GUI 에 스캔 결과를 알릴 준비 (12/01). rclpy 가 꺼져 있으면 아무 일도 하지 않는다
 
     # 구간 속도 [%]. 모드 1 의 속도표(VEL_*)를 같이 쓴다 (return_tray.speed).
     def _v(self, key, slow=False):
@@ -155,6 +186,8 @@ class Supply:
         inside = [t for t in targets if inside_box(t.x, t.y, corners)]
         if len(inside) < len(targets):
             self.log(f'[상자 2] 상자 밖의 큐브 {len(targets) - len(inside)}개는 무시함')
+        if not self.robot.dry_run:      # dry_run 은 좌표가 가짜라 화면에 그리지 않는다
+            gui_report.scan('box2', inside, z=float(self.pts['Z_TRAY_PICK']) + CUBE_CENTER_Z)
         return inside
 
     # 주문 색 큐브를 찾는다. 스캔 자세는 SCAN_POINTS (11/30 부터 하나).
@@ -235,15 +268,21 @@ class Supply:
         return False
 
     # 집을 자세. 방향은 상자 2 에서 티칭한 P_BOX2_DROP 의 것을 쓰고 손목만 turn 만큼 돌린다.
+    # x, y 에는 BOX2_GRIP_FIX 를 더한다 (12/01). 카메라 보정은 손목 0° 에서만 재서, 이 값이 없으면 손목을 돌릴수록
+    # 큐브가 손가락 폭 방향으로 어긋나 물리고 탑에서 층이 어긋난다 (tools/calib/measure_grip_offset.py).
     def pick_pose(self, target, turn):
         pose = self.pts.pose('P_BOX2_DROP')
-        pose[0], pose[1], pose[2] = target.x, target.y, float(self.pts['Z_TRAY_PICK'])
+        fix = self.pts.get('BOX2_GRIP_FIX') or (0.0, 0.0)
+        pose[0], pose[1], pose[2] = target.x + float(fix[0]), target.y + float(fix[1]), float(self.pts['Z_TRAY_PICK'])
         pose[5] = (pose[5] + turn + 180.0) % 360.0 - 180.0      # rz 는 -180~180 안으로
         return pose
 
     # 큐브 하나를 집어 접근 높이까지 올린다. 반환: 잡았는지.
     def _pick(self, target):
-        turn = target.turns[0]
+        stack = self.pts.get('P_STACK2_PICKUP')
+        turn = least_turn(target.turns, self.pts.pose('P_BOX2_DROP')[5],
+                          self.scan_rz if self.turn_by_path else None,
+                          float(stack['p'][5]) if stack else self.pts.pose('P_BOX2_DROP')[5])
         pick = self.pick_pose(target, turn)
         above = offset_pose(pick, dz=float(self.pts.get('APPROACH_OFFSET', 80.0)))
         self.log(f'{target.label} 집기: ({target.x:.1f}, {target.y:.1f}), 손목 {turn:+.1f}°')

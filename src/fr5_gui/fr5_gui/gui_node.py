@@ -62,7 +62,7 @@ STATE_TEXT = {
     'M1_PLACE': '글자 놓기', 'M1_VERIFY': '글자 검증', 'M1_FIX': '글자 고치기',
     'M1_RETURN': '글자 회수',
     'M2_COUNT': '색 큐브 세는 중', 'M2_SCAN': '색 큐브 찾는 중', 'M2_PUSH': '색 큐브 밀기',
-    'M2_PICK': '색 큐브 집기', 'M2_WAIT_END': '벨트에서 기다리는 중', 'M2_PICK_END': '벨트 끝 집기',
+    'M2_PICK': '색 큐브 집기', 'M2_PLACE_CONV': '벨트에 올리기', 'M2_WAIT_END': '벨트에서 기다리는 중', 'M2_PICK_END': '벨트 끝 집기',
     'M2_STACK': '탑 쌓기', 'M2_VERIFY': '탑 검증', 'M2_RETURN': '탑 회수',
 }
 # 알림 구분 → 글자 색

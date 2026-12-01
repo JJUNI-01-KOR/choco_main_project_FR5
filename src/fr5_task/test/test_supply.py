@@ -5,18 +5,20 @@ import re
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, '..'))
 from fr5_task import cam_map                                                # noqa: E402
 from fr5_task.points import Points                                          # noqa: E402
 from fr5_task.robot_io import RobotIO                                       # noqa: E402
 from fr5_task.supply import (GRIP_FAILED, NO_VISION, OK, Supply, Target,    # noqa: E402
-                             choose, inside_box, merge_targets, to_target, wrap180)
+                             choose, inside_box, least_turn, merge_targets, to_target, wrap180)
 
 POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
 # 시험용 변환: 카메라 x → base -y, 카메라 y → base -x (좌우가 뒤집힌 경우)
 CAL = {'BOX2_CAM_A': '[[0.0, -1.0], [-1.0, 0.0]]', 'BOX2_CAM_T': '[0.0, 0.0]',
-       'GRIP_AXIS_DEG': '0', 'GRIP_TURN_SIGN': '1'}
+       'GRIP_AXIS_DEG': '0', 'GRIP_TURN_SIGN': '1', 'BOX2_GRIP_FIX': '[0.0, 0.0]'}
 
 
 # 실측 전이라 비어 있는 변환값을 시험용 값으로 채운 points.yaml 을 만든다.
@@ -126,6 +128,70 @@ def test_pick_goes_down_from_above_with_turn(tmp_path):
     assert ['위' in m for m in moves] == [True, False, True]
     above_z = float(pts['Z_TRAY_PICK']) + float(pts['APPROACH_OFFSET'])
     assert f'{above_z:.1f}' in moves[0]
+
+
+# 손목 회전 보정(BOX2_GRIP_FIX)이 있으면 집는 자리 x, y 에 그만큼 더한다. 집은 자리 기록은 카메라가 본 자리 그대로다.
+def test_pick_pose_adds_grip_fix(tmp_path):
+    supply, _, pts, _ = make(tmp_path, [[cube('green', 10.0, 20.0)]])
+    pts._flat['BOX2_GRIP_FIX'] = [1.5, -0.5]
+    pick = supply.pick_pose(Target('green', 1.0, 2.0, [15.0]), 15.0)
+    assert pick[:2] == [2.5, 1.5]
+    result = supply.supply(['green'])
+    assert result.pick_history == [(-20.0, -10.0)]
+
+
+# 실물 값: 집는 기준 rz -178.85, 스캔 자세 rz 90.0, 탑 위 자세 rz -177.344 (12/01).
+PATH_RZ = dict(ref_rz=-178.85, scan_rz=90.0, stack_rz=-177.344)
+
+
+# 양쪽 축이 다 열린 큐브(+30° 또는 -60°): 스캔 → 집기 → 탑으로 가는 길 위에 있는 -60° 를 고른다.
+# +30° 는 121° 돌아갔다가 32° 되돌아온다 (합 153°), -60° 는 31° + 62° (합 93°).
+def test_least_turn_prefers_angle_on_the_way():
+    assert least_turn([30.0, -60.0], **PATH_RZ) == pytest.approx(-60.0)
+    assert least_turn([-20.0, 70.0], **PATH_RZ) == pytest.approx(-20.0)
+    assert least_turn([0.0, -90.0], **PATH_RZ) == pytest.approx(0.0)       # 둘 다 길 위(합이 같다) → 앞의 것 그대로
+
+
+# 한 축만 열린 큐브: 그리퍼는 반 바퀴 돌려도 같으므로 turn 과 turn ± 180° 중 덜 도는 쪽을 고른다.
+def test_least_turn_uses_half_turn_when_shorter():
+    assert least_turn([-64.6], **PATH_RZ) == pytest.approx(-64.6)       # 길 위에 있으면 그대로
+    assert least_turn([60.0], **PATH_RZ) == pytest.approx(-120.0)       # +60° (합 210°) 보다 -120° (합 150°)
+    assert least_turn([20.0], **PATH_RZ) == pytest.approx(20.0)         # 반 바퀴 돌린 -160° 는 더 멀다
+
+
+# 스캔 자세에서 반 바퀴 가까이 도는 각도(+88.9° ~ +90°)는 고르지 않는다 (12/01 J6 한계 err 185).
+def test_least_turn_avoids_half_turn_from_scan():
+    for turn in (88.9, 89.5, 89.99):
+        chosen = least_turn([turn], **PATH_RZ)
+        from_scan = abs((PATH_RZ['ref_rz'] + chosen - PATH_RZ['scan_rz'] + 180.0) % 360.0 - 180.0)
+        assert from_scan < 5.0
+
+
+# 어떤 큐브 각도에서도 스캔 → 집기, 집기 → 탑 회전이 각각 140° 를 넘지 않는다.
+def test_least_turn_never_rotates_far():
+    for yaw in range(-90, 90):
+        for turns in ([float(yaw)], sorted([float(yaw), wrap180(yaw + 90.0)], key=abs)):
+            rz = PATH_RZ['ref_rz'] + least_turn(turns, **PATH_RZ)
+            for other in (PATH_RZ['scan_rz'], PATH_RZ['stack_rz']):
+                assert abs((rz - other + 180.0) % 360.0 - 180.0) <= 140.0
+
+
+# 스캔 자세를 모르면(찍기 전) 예전처럼 가장 작은 각도를 쓴다.
+def test_least_turn_without_scan_keeps_first():
+    assert least_turn([30.0, -60.0], ref_rz=-178.85, scan_rz=None, stack_rz=-177.344) == 30.0
+
+
+# 공급이 집을 때 실제로 덜 도는 각도로 내려간다 (스캔 때 손목 90°).
+def test_pick_uses_least_turn(tmp_path):
+    supply, robot, pts, lines = make(tmp_path, [[cube('green', 10.0, 20.0, yaw=30.0)]])
+    supply.turn_by_path = True
+    ref = pts.pose('P_BOX2_DROP')[5]
+    robot.tcp_pose = lambda: [0.0, 0.0, 0.0, 0.0, 0.0, 90.0]
+    assert supply.supply(['green']).placed == 1
+    log = next(line for line in lines if '집기:' in line)
+    turn = float(log.split('손목')[1].replace('°', ''))
+    from_scan = abs((ref + turn - 90.0 + 180.0) % 360.0 - 180.0)
+    assert from_scan <= 92.0 and -92.0 <= turn <= 0.0
 
 
 def test_grip_failure_rescans_then_gives_up(tmp_path):

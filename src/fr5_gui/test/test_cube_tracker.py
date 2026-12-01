@@ -162,3 +162,39 @@ def test_parse_scan_reads_json_and_rejects_bad_text():
     for bad in ('not json', '{"cubes": []}', '{"area": "box1", "cubes": [{"x": 1}]}', '[]'):
         with pytest.raises(ValueError):
             parse_scan(bad)
+
+
+# 12/01 실물: 그리퍼 값이 늦게 와서, 잡힌 줄 알았을 때는 손이 이미 올라가 있었다.
+# 큐브는 손이 가장 낮았던(집은) 자세 기준으로 붙어야 한다. 그래야 손끝 아래에 매달려 보이지 않는다.
+def test_grab_noticed_after_the_hand_went_up_still_holds_the_cube_between_fingers():
+    t = tracker()
+    t.update(tcp(100, -500, 80, 30), 80.0)              # 큐브 위
+    t.update(tcp(100, -500, -11.3, 30), 80.0)           # 집는 높이 (큐브 중심이 손끝보다 11.3 위)
+    t.update(tcp(100, -500, 5, 30), 70.0)               # 값은 아직 닫히는 중인데 손은 올라가고 있다
+    for z in (15.0, 24.0):
+        t.update(tcp(100, -500, z, 30), 57.0)
+    assert t.held is not None and t.held.label == 'R'
+    assert np.allclose(t.held.T[:3, 3], (100, -500, 24.0 + 11.3))
+
+
+# 연 것을 늦게 알아도 큐브는 손이 가장 낮았던(놓은) 자리에 남는다. 손을 따라 올라가 떠 있지 않는다.
+def test_release_noticed_after_the_hand_went_up_leaves_the_cube_where_it_was_put():
+    t = tracker()
+    t.update(tcp(100, -500, -11.3, 30), 100.0)
+    t.grip_result(True)
+    t.update(tcp(-600, 100, 200, 0), 57.0)              # 판 위로 옮김
+    t.update(tcp(-600, 100, -11.3, 0), 57.0)            # 내려놓는 높이
+    for z in (0.0, 15.0, 30.0):
+        t.update(tcp(-600, 100, z, 0), 57.0)            # 값은 아직 쥔 채인데 손은 올라가고 있다
+    t.update(tcp(-600, 100, 40, 0), 90.0)
+    assert t.held is None
+    assert np.allclose(find(t, 'R').T[:3, 3], (-600, 100, 0.0))
+
+
+# 탑에서 집을 때는 맨 위 큐브가 붙는다 (아래 큐브가 손끝에 더 가깝지 않게, 쥔 큐브 중심 자리에서 가까운 것을 고른다).
+def test_grab_on_a_stack_takes_the_top_cube():
+    t = CubeTracker(ok_range=(55, 60), areas=AREAS)
+    t.set_scan('plate', [{'label': 'red', 'x': 0, 'y': 0, 'z': 12.5, 'yaw': 0},
+                         {'label': 'blue', 'x': 0, 'y': 0, 'z': 37.5, 'yaw': 0}])
+    t.update(tcp(0, 0, 26.2, 0), 80.0)                  # 위 큐브를 집는 높이 (손끝이 아래 큐브 윗면 위 1.2)
+    assert t.grip_result(True).label == 'blue'
