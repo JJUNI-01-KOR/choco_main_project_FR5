@@ -46,6 +46,25 @@ class _PickSteps:
         return self.picker.pick(needed)
 
 
+# 밀기 실행(push_policy.PushRunner.execute)을 감싸 밀기 전에 상태를 알린다 (12/01 권오민). after 를 주면 민 뒤 그 상태로 되돌린다.
+# pusher: 밀기를 가진 것 (PickWithPush, SupplyPush). 밀기가 없으면(runner 없음) 아무 일도 하지 않는다.
+# 주문마다 다시 불러도 겹쳐 감기지 않게 처음의 execute 를 적어 둔다.
+def _push_steps(pusher, step, state, after=None):
+    runner = getattr(pusher, 'runner', None)
+    if runner is None:
+        return
+    execute = getattr(runner, '_plain_execute', None) or runner.execute
+    runner._plain_execute = execute
+
+    def execute_with_step(plan):
+        step(state)
+        out = execute(plan)
+        if after:
+            step(after)
+        return out
+    runner.execute = execute_with_step
+
+
 # placer 를 감싸 놓기 전에 상태를 알리고, 놓은 뒤 개수를 올린다.
 class _PlaceSteps:
     def __init__(self, placer, step):
@@ -92,6 +111,7 @@ class Parts:
                 self._step('M2_PICK')
                 return pick(target)
             self.supplier._pick = pick_with_step
+            _push_steps(pusher, lambda state: self._step(state), 'M2_PUSH')     # 민 뒤에는 다시 찍으며 M2_SCAN 이 된다
 
         # 쌓기와 벨트 끝 집기는 상자 2 공급과 벨트 보충이 같이 쓴다. 상태 알림을 여기서 한 번만 붙인다
         place, pick_end, drop_fixed = self.conv._place_on_stack, self.conv._pick_at_end, self.conv._drop_in_box
@@ -145,6 +165,7 @@ class Parts:
             raise RuntimeError('글자 집기가 준비되지 않았다 (글자 모델 경로를 확인)')
         if self.marker_gate is not None and not self.marker_gate.go(1):
             return ReturnResult(status=NO_MARKER)
+        _push_steps(self.picker, step, 'M1_PUSH', after='M1_PICK')
         picks = PickLog(self.picker)         # 집은 자리를 적어 둔다 (회수 때 자리가 모자라면 거기에 놓는다)
         res = arrange(_PickSteps(picks, step), _PlaceSteps(LetterPlace(self.robot, self.pts, log=self.log), step),
                       self.pts, word, digit, log=self.log)

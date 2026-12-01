@@ -18,13 +18,13 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 
-from . import cam_map
+from . import cam_map, gui_report
 from .letter_layout import plate_to_base
 from .letter_place import TRAVEL_Z_DEFAULT, LetterPlace
 from .letter_pose import angle_diff, check_fingers_across_row, plan_options, spot_variants
 from .letter_select import BLOCKED, Candidate, choose, open_faces
 from .robot_io import offset_pose
-from .supply import inside_box
+from .supply import CUBE_CENTER_Z, inside_box
 
 OK = 'OK'
 NO_VISION = 'NO_VISION'        # 카메라에서 답이 없음
@@ -79,6 +79,7 @@ class LetterPick:
         self.last_cands = None                  # 마지막 스캔의 Candidate 목록 (로봇 좌표)
         # 상자 1 테두리 밖의 검출을 뺄지. dry_run 은 로봇 위치가 가짜(0, 0)라 좌표가 뜻이 없어서 끈다
         self.box_filter = not robot.dry_run
+        gui_report.start()      # GUI 에 스캔 결과를 알릴 준비 (권오민 12/01). rclpy 가 꺼져 있으면 아무 일도 하지 않는다
 
     # ---------------------------------------------------------------- 스캔
     def _calibration(self):
@@ -111,6 +112,10 @@ class LetterPick:
             out.append(Candidate(s.label, x, y, ud, lr, ref={'up_base': up_base, 'yaw_base': yaw_base, 'seen': s}))
         if outside:
             self.log(f'[상자 1] 상자 밖의 검출 {outside}개는 무시함')
+        # GUI 3D 화면에 글자 큐브를 띄운다 (권오민 12/01). GUI 는 큐브의 +Y 쪽을 글자 위로 그리므로 글자 위쪽 방향에서 90° 를 뺀다
+        if not self.robot.dry_run:
+            gui_report.scan('box1', out, z=float(self.pts['Z_TRAY_PICK']) + CUBE_CENTER_Z,
+                            yaw=lambda c: c.ref['up_base'] - 90.0)
         return out
 
     def find(self, needed):

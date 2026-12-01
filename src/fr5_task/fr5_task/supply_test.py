@@ -5,6 +5,8 @@
 #
 #   # 실물: 다른 터미널에서 vision_node 를 먼저 켠다 (카메라는 vision_node 가 연다)
 #   ros2 run fr5_vision vision_node
+#   # 스캔만: 스캔 자세로 가서 한 번 찍고 끝낸다 (집지 않음). GUI 를 켜 두면 상자 2 에 큐브가 뜬다 (12/01)
+#   ros2 run fr5_task supply_test --ros-args -p scan_only:=true -p vel_move:=10.0
 #   # 처음에는 집었다가 그 자리에 다시 내려놓기만 한다 (탑으로 가지 않음)
 #   ros2 run fr5_task supply_test --ros-args -p color:=yellow -p count:=1 -p pick_only:=true -p vel_move:=10.0
 #   # 상자 2 안에서 옮기기: 하나 집고 → 쥔 채 상자 2 를 다시 찍어 → 빈 곳 가운데에 놓는다 (판 2 로 가지 않음)
@@ -53,6 +55,7 @@ class SupplyTest(Node):
         self.declare_parameter('color', 'yellow')       # 주문 색
         self.declare_parameter('count', 1)              # 주문 개수 (층 수, 1~3)
         self.declare_parameter('first_layer', 1)        # 첫 큐브를 놓을 층 (탑이 비어 있으면 1)
+        self.declare_parameter('scan_only', False)      # true 면 스캔 자세에서 한 번 찍고 끝낸다 (집지 않음, GUI 표시 확인용)
         self.declare_parameter('pick_only', False)      # true 면 집었다가 그 자리에 다시 내려놓는다
         self.declare_parameter('relocate', False)       # true 면 집은 뒤 상자 2 를 다시 찍어 빈 곳에 옮겨 놓는다 (판 2 로 안 감)
         self.declare_parameter('push_model', '')        # 밀기 정책 모델 경로. 주면 막힌 큐브를 밀어서 집는다 (torch 필요)
@@ -129,6 +132,18 @@ def run(node):
         log('[dry_run] 카메라 변환값이 아직 없어 시험용 값으로 돌린다')
         pts._flat.update(BOX2_CAM_A=[[0.0, -1.0], [-1.0, 0.0]], BOX2_CAM_T=[0.0, 0.0],
                          GRIP_AXIS_DEG=0, GRIP_TURN_SIGN=1)
+
+    # scan_only: 스캔 자세에서 한 번 찍어 본 큐브를 적고 끝낸다. 결과는 supply.scan 이 /task/scan 으로도 내보낸다
+    if node.get_parameter('scan_only').value:
+        seen = supply.scan('P_SCAN_BOX2_0')
+        if seen is None:
+            log('카메라에서 답이 없음')
+            return
+        log(f'스캔만: 상자 2 에 큐브 {len(seen)}개')
+        for t in seen:
+            log(f'  {t.label}: ({t.x:.1f}, {t.y:.1f}), 방향 {t.yaw:.1f}°' + ('' if t.graspable else ' (막힘)'))
+        time.sleep(1.0)         # 알림이 GUI 로 나갈 시간
+        return
 
     # pick_only: 집어서 접근 높이까지 든 뒤 그 자리에 다시 내려놓는다
     def put_back(layer):
