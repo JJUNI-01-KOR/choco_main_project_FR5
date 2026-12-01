@@ -8,6 +8,7 @@
 그리퍼 값은 % 단위다. 우리 PGEA-100-40은 0% = 닫힘, 100% = 열림(44 mm).
 """
 import time
+import xmlrpc.client
 
 DEFAULT_IP = '192.168.57.2'
 GRIPPER_INDEX = 1
@@ -31,6 +32,7 @@ class RobotIO:
         self.vel_move = float(points.get('vel_move', 30))
         self.vel_pick = float(points.get('vel_pick', 10))
         self.robot = None
+        self._stop_rpc = None      # 비상 정지 전용 연결 (connect 에서 만든다)
         self._estop = False
         # dry_run 용 가짜 상태
         self._sim_pose = [0.0] * 6
@@ -45,6 +47,9 @@ class RobotIO:
             return
         from fairino import Robot   # 로봇 PC에만 설치돼 있어서 여기서 import
         self.robot = Robot.RPC(self.ip)
+        # 비상 정지는 연결을 따로 쓴다. 이동 명령이 끝나기를 기다리는 중에 같은 연결로 StopMotion 을 보내면
+        # CannotSendRequest 로 노드가 죽는다 (12/01 실물)
+        self._stop_rpc = xmlrpc.client.ServerProxy(f'http://{self.ip}:20003/RPC2')
         time.sleep(0.5)             # 상태 패킷 수신 대기
         self._check(self.robot.ResetAllError(), 'ResetAllError')
         self._check(self.robot.RobotEnable(1), 'RobotEnable')
@@ -65,13 +70,18 @@ class RobotIO:
         if self.robot is not None:
             self.robot.CloseRPC()
             self.robot = None
+            self._stop_rpc = None
 
     # ------------------------------------------------------------- 비상 정지
     def stop(self):
         """비상 정지 콜백에서 부른다. 이후 모든 동작은 EStop 예외를 낸다."""
         self._estop = True
-        if self.robot is not None:
-            self.robot.StopMotion()
+        if self._stop_rpc is not None:
+            try:
+                self._stop_rpc.StopMotion()
+            except Exception as e:      # 정지 콜백이 죽으면 안 된다
+                self.log(f'!! StopMotion 을 보내지 못함: {e}')
+                return
         self.log('정지: StopMotion')
 
     def clear_stop(self):
@@ -241,6 +251,8 @@ class RobotIO:
     # ------------------------------------------------------------------ 내부
     def _check(self, ret, what):
         err = ret[0] if isinstance(ret, tuple) else ret
+        if err != 0 and self._estop:      # 정지로 끊긴 이동은 로봇 오류가 아니라 비상 정지다
+            raise EStop(f'{what}: 비상 정지로 중단 (err={err})')
         if err != 0:
             code = None
             try:
