@@ -1,0 +1,11 @@
+uint8 BOX1=1
+uint8 BOX2=2
+uint8 PLATE1=3
+uint8 STACK2=4
+uint8 CONV_END=5
+uint8  area
+string target        # 빈 값이면 전부
+---
+bool   success
+string message
+Cube[] cubes
