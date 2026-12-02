@@ -121,10 +121,20 @@ def test_clear_outside_removes_cubes_on_plates_but_keeps_boxes():
 
 
 # /task/grip 이 오지 않을 때: 그리퍼 % 만으로 판정한다
+# 손끝 자세와 그리퍼 값을 0.05초 간격으로 넣는다 (실물의 /joint_states 와 같은 간격). pcts 의 값마다 한 번.
+def feed(t, clock, x, y, z, rz, pcts, **kw):
+    for pct in pcts:
+        clock[0] += 0.05
+        t.update(tcp(x, y, z, rz), pct, now=clock[0], **kw)
+
+
 def test_without_grip_topic_settling_in_range_grabs():
-    t = tracker()
-    for pct in (100.0, 80.0, 62.0, 57.2, 57.0):
-        t.update(tcp(100, -500, 0, 30), pct)
+    t, clock = tracker(), [0.0]
+    feed(t, clock, 100, -500, 80, 30, [100.0] * 3)              # 큐브 위
+    feed(t, clock, 100, -500, 0, 30, [100.0] * 3)               # 내려감
+    feed(t, clock, 100, -500, 0, 30, [80.0, 62.0, 57.2] + [57.0] * 4)
+    assert t.held is None                                       # 범위에 들어온 지 0.4초가 안 됐다
+    feed(t, clock, 100, -500, 0, 30, [57.0] * 6)
     assert t.held is not None and t.held.label == 'R'
 
 
@@ -167,12 +177,12 @@ def test_parse_scan_reads_json_and_rejects_bad_text():
 # 12/01 실물: 그리퍼 값이 늦게 와서, 잡힌 줄 알았을 때는 손이 이미 올라가 있었다.
 # 큐브는 손이 가장 낮았던(집은) 자세 기준으로 붙어야 한다. 그래야 손끝 아래에 매달려 보이지 않는다.
 def test_grab_noticed_after_the_hand_went_up_still_holds_the_cube_between_fingers():
-    t = tracker()
-    t.update(tcp(100, -500, 80, 30), 80.0)              # 큐브 위
-    t.update(tcp(100, -500, -11.3, 30), 80.0)           # 집는 높이 (큐브 중심이 손끝보다 11.3 위)
-    t.update(tcp(100, -500, 5, 30), 70.0)               # 값은 아직 닫히는 중인데 손은 올라가고 있다
-    for z in (15.0, 24.0):
-        t.update(tcp(100, -500, z, 30), 57.0)
+    t, clock = tracker(), [0.0]
+    feed(t, clock, 100, -500, 80, 30, [80.0])           # 큐브 위
+    feed(t, clock, 100, -500, -11.3, 30, [80.0])        # 집는 높이 (큐브 중심이 손끝보다 11.3 위)
+    feed(t, clock, 100, -500, 5, 30, [70.0])            # 값은 아직 닫히는 중인데 손은 올라가고 있다
+    for z in (8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 23.0, 24.0):
+        feed(t, clock, 100, -500, z, 30, [57.0])
     assert t.held is not None and t.held.label == 'R'
     assert np.allclose(t.held.T[:3, 3], (100, -500, 24.0 + 11.3))
 
@@ -251,3 +261,40 @@ def test_put_back_at_same_spot_uses_the_release_pose():
     cube = next(c for c in t.cubes if c.label == 'R')
     assert yaw_of(cube.T) == pytest.approx(before + 40.0, abs=0.01)     # 쥐고 40° 돌려 놓았으면 큐브도 40° 돈다
 
+
+
+# ---------------------------------------------------------------- 밀기 (12/02 실물: 회색 큐브가 생겨 공중에 떴다)
+# 그리퍼 값은 관절 값보다 드물게 바뀐다: 같은 값이 세 번씩 온다 (실물에서 지나가는 중에도 같은 값이 이어졌다).
+def stale(values, repeat=3):
+    return [v for v in values for _ in range(repeat)]
+
+
+# 밀려고 스캔 자세에서 손가락을 0 % 로 닫을 때 값이 성공 범위(55~60)를 지나간다. 잡은 것이 아니다.
+def test_closing_to_push_at_scan_height_is_not_a_grab():
+    t, clock = tracker(), [0.0]
+    feed(t, clock, 150, -550, 400, -90, [80.0] * 5)
+    feed(t, clock, 150, -550, 400, -90, stale([72.0, 64.0, 58.0, 56.0, 48.0, 30.0, 10.0, 0.0]))
+    assert t.held is None and [c.kind for c in t.cubes] == ['letter', 'letter']
+    # 닫은 채 내려가 40 mm 밀고 올라온다
+    feed(t, clock, 230, -470, 100, 30, [0.0] * 5); feed(t, clock, 230, -470, 3, 30, [0.0] * 5)
+    feed(t, clock, 260, -445, 3, 30, [0.0] * 5); feed(t, clock, 260, -445, 100, 30, [0.0] * 5)
+    # 다음 집기를 하려고 벌릴 때도 범위를 지나간다
+    feed(t, clock, 260, -445, 100, 30, stale([10.0, 30.0, 48.0, 56.0, 58.0, 64.0, 72.0, 80.0]))
+    assert t.held is None and all(c.kind != 'unknown' for c in t.cubes)
+
+
+# 높은 데서 값이 범위 안에 오래 머물러도 (천천히 지나가도) 손이 내려온 적이 없으면 잡은 것이 아니다.
+def test_value_in_range_without_coming_down_is_not_a_grab():
+    t, clock = tracker(), [0.0]
+    feed(t, clock, 150, -550, 400, -90, [80.0] * 3 + [57.0] * 20)
+    assert t.held is None and all(c.kind != 'unknown' for c in t.cubes)
+
+
+# 밀기 상태에서는 부르는 쪽(GUI)이 막는다. 내려가서 값이 범위 안에 멈춰 있어도 잡지 않는다.
+def test_no_grab_while_the_caller_blocks_it():
+    t, clock = tracker(), [0.0]
+    feed(t, clock, 100, -500, 80, 30, [80.0] * 3, can_grab=False)
+    feed(t, clock, 100, -500, 0, 30, [57.0] * 20, can_grab=False)
+    assert t.held is None
+    feed(t, clock, 100, -500, 0, 30, [57.0] * 12)               # 막지 않으면 그때부터 다시 재서 잡는다
+    assert t.held is not None and t.held.label == 'R'
