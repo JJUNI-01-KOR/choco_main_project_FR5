@@ -24,7 +24,10 @@ GUI(/task/command)나 실행 인자(order)로 주문을 받아
   ros2 run --prefix ~/venvs/choco_yolo/bin/python fr5_task task_manager --ros-args ... -p push_model:=...
 
 토픽
-  받음: /task/command (TaskCommand), /emergency_stop (Bool, true 정지·false 해제), /conveyor/sensor (Bool)
+  받음: /task/command (TaskCommand), /emergency_stop (Bool, true 정지·false 해제), /conveyor/sensor (Bool),
+        /task/cleanup (Empty, GUI 의 "정리하기" 버튼. 다 만들고 기다리는 중(WAIT_CLEAR)일 때 회수를 시작한다. 12/02 권오민),
+        /task/home (Empty, GUI 의 "홈으로" 버튼. 대기 중일 때만 P_HOME 으로 간다. 12/02 권오민),
+        /task/gripper_open (Empty, GUI 의 "그리퍼 열기" 버튼. 대기 중일 때만 연다. 12/02 권오민)
   보냄: /task/status (TaskStatus, 0.5초마다), /conveyor/cmd (String, S 가동·X 정지),
         /joint_states (j1~j6 rad + gripper %, GUI 로봇 화면용)
 """
@@ -39,7 +42,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 
 from fr5_interfaces.msg import TaskCommand, TaskStatus
 
@@ -51,6 +54,8 @@ from .robot_io import DEFAULT_IP, EStop, RobotIO
 
 MODE_BOTH = getattr(TaskCommand, 'MODE_BOTH', 3)
 JOINT_NAMES = ['j1', 'j2', 'j3', 'j4', 'j5', 'j6']
+HOME = object()         # 주문 줄(orders)에 넣는 "홈으로" 표시 (12/02 권오민)
+OPEN = object()         # 주문 줄(orders)에 넣는 "그리퍼 열기" 표시 (12/02 권오민)
 
 
 class TaskManager(Node):
@@ -59,7 +64,8 @@ class TaskManager(Node):
         self.declare_parameter('order', '')             # 예: YELLOW2. 주면 한 번 돌리고 끝낸다. 비우면 GUI 주문을 기다린다
         self.declare_parameter('parts', 'both')         # both / letters / stack (order 를 줄 때만 쓴다)
         self.declare_parameter('return_after', True)    # 다 만든 뒤 탑을 상자 2 로 되돌린다
-        self.declare_parameter('hold_sec', 5.0)         # 되돌리기 전에 결과를 보여 주는 시간
+        self.declare_parameter('hold_sec', 5.0)         # 되돌리기 전에 결과를 보여 주는 시간 (clear_button 이 꺼져 있거나 order 로 실행할 때)
+        self.declare_parameter('clear_button', True)    # GUI 주문은 다 만든 뒤 "정리하기" 를 기다렸다가 되돌린다 (12/02 권오민)
         self.declare_parameter('home_first', True)
         self.declare_parameter('vel_move', 0.0)         # 0 이면 points.yaml 의 값
         self.declare_parameter('letter_model', '')      # 글자 검출 모델 (letter_obb.pt). 비우면 글자 배열은 못 한다
@@ -76,6 +82,7 @@ class TaskManager(Node):
         self.robot = None
         self.arrived = threading.Event()
         self.estop = threading.Event()
+        self.tidy = threading.Event()           # GUI 의 "정리하기" 가 왔는지
         self.orders = queue.Queue()
         self.busy = False
         self.status = ('IDLE', 0, 0, '')        # state, done, total, warning
@@ -86,6 +93,9 @@ class TaskManager(Node):
         self.cmd_pub = self.create_publisher(String, '/conveyor/cmd', 10)
         self.create_subscription(TaskCommand, '/task/command', self.on_command, reliable)
         self.create_subscription(Bool, '/emergency_stop', self.on_estop, reliable)
+        self.create_subscription(Empty, '/task/cleanup', self.on_cleanup, reliable)
+        self.create_subscription(Empty, '/task/home', self.on_home, reliable)
+        self.create_subscription(Empty, '/task/gripper_open', self.on_gripper_open, reliable)
         self.create_subscription(Bool, '/conveyor/sensor', self.on_sensor, 10)
         self.create_timer(0.5, self.publish_status)
         self.create_timer(0.05, self.publish_joints)    # 12/01 권오민: 0.2 → 0.05. GUI 가 그리퍼 값이 머무는 횟수로 잡힘을 가린다
@@ -103,6 +113,37 @@ class TaskManager(Node):
             return
         self.busy = True
         self.orders.put(order)
+
+    # GUI 의 "정리하기" 버튼 (12/02 권오민). 다 만들고 기다리는 중일 때만 받는다.
+    def on_cleanup(self, msg):
+        if self.status[0] != 'WAIT_CLEAR':
+            self.get_logger().warn('정리하기를 기다리는 중이 아니라 무시한다')
+            return
+        self.tidy.set()
+
+    # 정리하기가 올 때까지 기다린다 (동작 스레드가 부른다). 비상 정지가 걸리면 기다리기를 그만둔다:
+    # 그 뒤의 첫 로봇 동작에서 EStop 이 나서 주문이 중단된다.
+    def wait_clear(self):
+        self.tidy.clear()
+        while rclpy.ok() and not self.estop.is_set():
+            if self.tidy.wait(0.2):
+                return
+
+    # GUI 의 "홈으로" 버튼 (12/02 권오민). 주문과 같은 줄에 넣어 동작 스레드가 차례로 처리한다.
+    def on_home(self, msg):
+        if self.busy or self.estop.is_set():
+            self.get_logger().warn('작업 중이거나 비상 정지 상태라 홈 명령을 무시한다')
+            return
+        self.busy = True
+        self.orders.put(HOME)
+
+    # GUI 의 "그리퍼 열기" 버튼 (12/02 권오민). 비상 정지로 멈췄을 때 쥐고 있던 큐브를 놓게 한다.
+    def on_gripper_open(self, msg):
+        if self.busy or self.estop.is_set():
+            self.get_logger().warn('작업 중이거나 비상 정지 상태라 그리퍼 열기를 무시한다')
+            return
+        self.busy = True
+        self.orders.put(OPEN)
 
     def on_sensor(self, msg):
         if msg.data:
@@ -240,7 +281,9 @@ def run(node):
     robot.connect()
     parts, vision = build(node, pts, robot, log, need_letters=first is None or bool(first.word))
     flow = OrderFlow(parts, report=node.report, log=log, max_other=int(pts.get('CONV_MAX_OTHER', 6)),
-                     hold_s=0.0 if get('dry_run') else float(get('hold_sec')))
+                     hold_s=0.0 if get('dry_run') else float(get('hold_sec')),
+                     # 실행 인자(order)로 준 주문은 누를 사람이 없으니 기다리지 않는다
+                     wait_clear=node.wait_clear if get('clear_button') and not once else None)
     try:
         if get('home_first'):
             node.report('HOME', 0, 0, '')
@@ -256,12 +299,54 @@ def run(node):
                 order = node.orders.get(timeout=0.2)
             except queue.Empty:
                 continue
-            run_order(node, flow, order, do_return=get('return_after'))
+            if order is HOME:
+                run_manual(node, '홈 이동', lambda: go_home(robot, pts), state='HOME')
+            elif order is OPEN:
+                run_manual(node, '그리퍼 열기', lambda: open_gripper(robot, pts))
+            else:
+                run_order(node, flow, order, do_return=get('return_after'))
             node.busy = False
             if once:
                 break
     finally:
         vision.stop()
+
+
+# 홈으로 보낸다 (12/02 권오민). 비상 정지로 주문이 끊기면 로봇이 상자 안이나 판 바로 위에 낮게 서 있을 수 있다.
+# 거기서 곧장 P_HOME 으로 관절 이동하면 상자 벽이나 탑을 칠 수 있어서, 낮으면 먼저 제자리에서 곧게 올라간다.
+# 올라가는 높이는 큐브를 들고 상자 밖으로 나갈 때와 같다 (Z_TRAY_PICK + CARRY_OFFSET).
+def go_home(robot, pts):
+    safe_z = float(pts['Z_TRAY_PICK']) + float(pts.get('CARRY_OFFSET', 150))
+    pose = robot.tcp_pose()
+    if pose[2] < safe_z:
+        robot.movel(pose[:2] + [safe_z] + pose[3:], what='홈 전 상승')
+    robot.move_point('P_HOME')
+
+
+# 그리퍼를 끝까지 연다 (12/02 권오민). 쥐고 있던 큐브가 튀지 않게 탑에 놓을 때와 같은 속도로 천천히 연다.
+# 로봇은 움직이지 않는다. 큐브가 떨어지므로 사람이 손으로 받치고 누른다.
+def open_gripper(robot, pts):
+    robot.gripper(100, speed=pts.get('PLACE_OPEN_SPEED_PCT', 10), what='그리퍼 열기 (GUI)')
+
+
+# GUI 버튼으로 온 손 조작 한 건 (홈 이동, 그리퍼 열기). 비상 정지·로봇 오류는 주문과 같게 다룬다.
+# what: 로그에 쓸 이름. action: 할 일. state: 하는 동안 알릴 상태 (없으면 상태를 바꾸지 않는다).
+def run_manual(node, what, action, state=None):
+    logger = node.get_logger()
+    try:
+        if state:
+            node.report(state, 0, 0, '')
+        action()
+        node.report('IDLE', 0, 0, '')
+    except EStop:
+        logger.error(f'비상 정지로 {what} 중단. 주변을 확인하고 GUI 에서 해제한다')
+        while node.estop.is_set() and rclpy.ok():
+            time.sleep(0.2)
+        node.report('IDLE', 0, 0, f'비상 정지로 {what} 중단됨')
+    except Exception as e:
+        logger.error(f'{what} 중단: {e}')
+        node.report('ERROR', 0, 0, f'{e}. 로봇을 확인하고 task_manager 를 다시 켜세요')
+        raise
 
 
 # 주문 한 건. 비상 정지·로봇 오류면 로봇을 더 움직이지 않고 상태만 알린다.

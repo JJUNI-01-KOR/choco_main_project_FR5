@@ -8,9 +8,13 @@
 #          큐브가 어디 있는지는 cube_tracker 가 정한다.
 # 비상 정지: 누르면 /emergency_stop 에 true 를 보내고 버튼이 "해제" 로 바뀐다. "해제" 를 눌러 false 를 보내기 전에는
 #           새 주문을 보낼 수 없다. false 를 받아 정지를 푸는 쪽(task_manager)은 팀과 맞춰야 한다.
+# 정리하기: 다 만든 뒤 로봇이 P_END_WAIT 에서 기다리는 동안(WAIT_CLEAR)에만 눌린다 (12/02). /task/cleanup 을 보내면
+#           받는 쪽이 탑 → 글자 순서로 회수하고 홈으로 간다. 전에는 5초 뒤 저절로 회수해 볼 시간이 없었다.
+# 홈: "홈으로" 를 누르면 /task/home 을 보낸다 (12/02). 대기 중일 때만 눌린다. 받는 쪽이 P_HOME 으로 보낸다.
+# 그리퍼 열기: /task/gripper_open 을 보낸다 (12/02). 비상 정지로 멈췄을 때 쥐고 있던 큐브를 놓게 한다. 홈과 같은 조건.
 # 구조: ROS2 노드는 별도 스레드(RosWorker)에서 돌고, 콜백은 시그널만 보내거나 최신 값만 적어 둔다.
 #       화면(MainWindow)은 GUI 스레드에서만 위젯을 고친다.
-# 토픽: /task/command (보냄), /emergency_stop (보냄), /task/status (받음), /joint_states (받음).
+# 토픽: /task/command (보냄), /emergency_stop (보냄), /task/cleanup (보냄), /task/home (보냄), /task/gripper_open (보냄), /task/status (받음), /joint_states (받음).
 #       /joint_states 는 설계서 4.2 에 아직 없다. 로봇 화면용으로 팀과 정해야 한다 (이름 j1~j6, 단위 rad).
 # 큐브 표시용으로 받는 값 (없어도 GUI 는 돈다. 그때는 큐브가 보이지 않을 뿐이다. 팀과 정해야 한다):
 #       /joint_states 의 name 'gripper' : 그리퍼 위치 [%] (0~100). 일곱 번째 값으로 싣는다
@@ -31,7 +35,7 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 
 from fr5_interfaces.msg import TaskCommand, TaskStatus
 
@@ -55,7 +59,7 @@ UNKNOWN_CUBE_COLOR = '#8a8f98'  # 스캔 없이 집힌 큐브 (벨트)
 
 # 상태 이름(설계서 8.3) → 화면에 보일 말
 STATE_TEXT = {
-    'IDLE': '대기', 'HOME': '홈으로 이동', 'ERROR': '오류', 'ESTOP': '비상 정지', 'RECOVER': '복구 중',
+    'IDLE': '대기', 'WAIT_CLEAR': '완성. 정리하기를 기다리는 중', 'HOME': '홈으로 이동', 'ERROR': '오류', 'ESTOP': '비상 정지', 'RECOVER': '복구 중',
     'M1_SCAN': '글자 큐브 찾는 중', 'M1_PUSH': '글자 큐브 밀기', 'M1_PICK': '글자 큐브 집기',
     'M1_PLACE': '글자 놓기', 'M1_VERIFY': '글자 검증', 'M1_FIX': '글자 고치기',
     'M1_RETURN': '글자 회수',
@@ -81,6 +85,12 @@ QPushButton:disabled { color: #6f747d; background: #33353a; border-color: #3f424
 QPushButton#layer:checked { background: #2f6fbe; border-color: #6cb6ff; font-weight: bold; }
 QPushButton#start { font-size: 18px; font-weight: bold; }
 QPushButton#start:enabled { background: #2f6fbe; border-color: #6cb6ff; }
+QPushButton#tidy { font-size: 18px; font-weight: bold; }
+QPushButton#tidy:enabled { background: #b8860b; border-color: #ffd978; color: white; }
+QPushButton#home { font-size: 17px; font-weight: bold; }
+QPushButton#home:enabled { background: #3d5a45; border-color: #6fbf8a; }
+QPushButton#open { font-size: 17px; font-weight: bold; }
+QPushButton#open:enabled { background: #4a4f63; border-color: #8f9bd6; }
 QPushButton#estop { background: #c62828; color: white; font-size: 26px; font-weight: bold;
                     border: 2px solid #ff8a80; border-radius: 6px; }
 QPushButton#estop:pressed { background: #8e0000; }
@@ -123,6 +133,9 @@ class RosWorker(QThread):
         reliable = QoSProfile(depth=10, reliability=ReliabilityPolicy.RELIABLE)
         self._cmd_pub = self.node.create_publisher(TaskCommand, '/task/command', reliable)
         self._estop_pub = self.node.create_publisher(Bool, '/emergency_stop', reliable)
+        self._home_pub = self.node.create_publisher(Empty, '/task/home', reliable)
+        self._cleanup_pub = self.node.create_publisher(Empty, '/task/cleanup', reliable)
+        self._open_pub = self.node.create_publisher(Empty, '/task/gripper_open', reliable)
         self.node.create_subscription(TaskStatus, '/task/status', self._on_status, 10)
         self.node.create_subscription(JointState, '/joint_states', self._on_joints, 10)
         self.node.create_subscription(String, '/task/scan', lambda m: self.scan.emit(m.data), reliable)
@@ -154,6 +167,18 @@ class RosWorker(QThread):
         msg.stack_colors = stack_colors
         self._cmd_pub.publish(msg)
         return letters
+
+    # 정리하라고 보낸다. 받는 쪽(task_manager)은 다 만들고 기다리는 중(WAIT_CLEAR)일 때만 회수를 시작한다.
+    def send_cleanup(self):
+        self._cleanup_pub.publish(Empty())
+
+    # 홈으로 가라고 보낸다. 받는 쪽(task_manager)은 대기 중일 때만 P_HOME 으로 간다.
+    def send_home(self):
+        self._home_pub.publish(Empty())
+
+    # 그리퍼를 열라고 보낸다. 받는 쪽(task_manager)은 대기 중일 때만 연다.
+    def send_gripper_open(self):
+        self._open_pub.publish(Empty())
 
     # 비상 정지를 보낸다. on=False 면 해제.
     def send_estop(self, on=True):
@@ -304,6 +329,12 @@ class MainWindow(QMainWindow):
         self.start_button.setMinimumHeight(54)
         self.start_button.clicked.connect(self.start)
         layout.addWidget(self.start_button)
+        # 정리하기: 다 만든 뒤 로봇이 기다리는 동안(WAIT_CLEAR)에만 눌린다. 누르면 탑 → 글자 순서로 회수하고 홈으로 간다.
+        self.tidy_button = QPushButton('↩   정리하기')
+        self.tidy_button.setObjectName('tidy')
+        self.tidy_button.setMinimumHeight(54)
+        self.tidy_button.clicked.connect(self.tidy_up)
+        layout.addWidget(self.tidy_button)
         self.start_hint = QLabel('')
         self.start_hint.setWordWrap(True)
         self.start_hint.setStyleSheet('color: #9aa0aa; font-size: 13px;')
@@ -331,6 +362,21 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.warning_label)
 
         layout.addStretch(1)
+        # 홈: 대기 중일 때만 눌린다 (작업 중이거나 비상 정지 중에는 꺼진다).
+        self.home_button = QPushButton('⌂   홈으로')
+        self.home_button.setObjectName('home')
+        self.home_button.setMinimumHeight(50)
+        self.home_button.clicked.connect(self.go_home)
+        # 그리퍼 열기: 비상 정지로 멈췄을 때 쥐고 있던 큐브를 놓게 한다. 큐브를 손으로 받치고 누른다. 홈과 같은 조건에서만 눌린다.
+        self.open_button = QPushButton('✋   그리퍼 열기')
+        self.open_button.setObjectName('open')
+        self.open_button.setMinimumHeight(50)
+        self.open_button.clicked.connect(self.open_gripper)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        row.addWidget(self.home_button)
+        row.addWidget(self.open_button)
+        layout.addLayout(row)
         # 비상 정지: 어떤 상태에서도 눌리고 확인 창을 띄우지 않는다. 누른 뒤에는 "해제" 버튼이 된다.
         self.estop_button = QPushButton('비상 정지')
         self.estop_button.setObjectName('estop')
@@ -439,11 +485,39 @@ class MainWindow(QMainWindow):
             return False, '비상 정지 중이다. 해제를 누른다'
         if not self.connected():
             return False, '상태 머신과 연결되지 않았다'
+        if self.state == 'WAIT_CLEAR':
+            return False, '다 만들었다. 다 봤으면 정리하기를 누른다'
         if self.state not in READY_STATES:
             return False, '작업 중에는 새 주문을 받지 않는다'
         if self.color is None or self.layers is None:
             return False, '색과 층 수를 고른다'
         return True, ''
+
+    # 홈으로 보낼 수 있는 상태인지: 연결됨, 대기 중, 비상 정지 아님. 색과 층 수는 안 골라도 된다.
+    def can_home(self):
+        return not self.stopped and self.connected() and self.state in READY_STATES
+
+    def go_home(self):
+        if not self.can_home():
+            return
+        self.ros.send_home()
+        self.log('주문', '홈으로 이동 보냄')
+
+    # 정리하기를 누를 수 있는 상태인지: 연결됨, 다 만들고 기다리는 중, 비상 정지 아님.
+    def can_tidy(self):
+        return not self.stopped and self.connected() and self.state == 'WAIT_CLEAR'
+
+    def tidy_up(self):
+        if not self.can_tidy():
+            return
+        self.ros.send_cleanup()
+        self.log('주문', '정리하기 보냄')
+
+    def open_gripper(self):
+        if not self.can_home():
+            return
+        self.ros.send_gripper_open()
+        self.log('주문', '그리퍼 열기 보냄')
 
     def start(self):
         ok, _ = self.can_start()
@@ -562,6 +636,9 @@ class MainWindow(QMainWindow):
         ok, why = self.can_start()
         self.start_button.setEnabled(ok)
         self.start_hint.setText(why)
+        self.home_button.setEnabled(self.can_home())
+        self.tidy_button.setEnabled(self.can_tidy())
+        self.open_button.setEnabled(self.can_home())
         busy = linked and self.state not in READY_STATES
         for b in self.color_group.buttons() + self.layer_group.buttons() + [self.clear_button]:
             b.setEnabled(not busy)

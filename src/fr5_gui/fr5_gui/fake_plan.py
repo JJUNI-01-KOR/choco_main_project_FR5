@@ -42,7 +42,6 @@ LETTER_YAW = 180.0
 REGRASP_OVER = 135.0                        # 돌려야 할 각 [deg] 이 이보다 크면 내려놓고 다시 잡는다
 FREE_YAWS = [float(a) for a in range(0, 360, 10)]       # 방향을 따지지 않고 놓을 때 고를 수 있는 각
 SQUARE_YAWS = [0.0, 90.0, 180.0, 270.0]                 # 판에 반듯하게 놓을 때 고를 수 있는 각
-HOLD_SEC = 3.0                              # 다 만든 뒤 회수하기 전에 보여 주는 시간
 WRIST_LIMIT = 170.0                         # 손목(J6)이 갈 수 있는 각의 한도 [deg]
 # 구역 → 그 구역에서 자세를 풀 때 출발점으로 삼는 티칭 점 (관절값)
 ZONE_POINT = {'box1': 'P_SCAN_BOX1_0', 'box2': 'P_SCAN_BOX2_0', 'plate1': 'P_SCAN_PLATE1',
@@ -90,6 +89,8 @@ class Planner:
         self.model, self.pts = model, pts
         self.seed = {zone: pts.joints(name) for zone, name in ZONE_POINT.items()}
         self.home = pts.joints('P_HOME')
+        # 다 만든 뒤 "정리하기" 를 기다리며 서 있는 자리 (12/02). 티칭점이 없으면 홈에서 기다린다
+        self.end_wait = pts.joints('P_END_WAIT') if pts.get('P_END_WAIT') is not None else list(self.home)
         self.steps = []
         self.world = []
         # 손목(J6)을 1도 돌릴 때 손끝이 z 축으로 도는 각 (아래를 보는 그리퍼라 -1 에 가깝다)
@@ -285,10 +286,10 @@ class Planner:
                                     FREE_YAWS, 'M2_PICK_END', 'M2_PICK_END', area='box2')
         if failed:
             self.state('ERROR', failed)
-        else:
-            self.state('HOME')
-            self.add('move', q=self.home)
-            self.add('wait', sec=HOLD_SEC)
+        else:                       # 다 만듦: 대기 자리에 서서 GUI 의 "정리하기" 를 기다린다 (12/02. 전에는 홈에서 3초)
+            self.add('move', q=self.end_wait)
+            self.state('WAIT_CLEAR')
+            self.add('wait_clear')
         if stack:
             self.give_back(stack[::-1], 'plate2', 'box2', 'BOX2_CORNER_CUBES', 'M2_RETURN', homes)
         if placed:

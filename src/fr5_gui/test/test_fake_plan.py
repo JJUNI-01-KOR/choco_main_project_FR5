@@ -28,7 +28,7 @@ def planner():
     return Planner(RobotModel(DESC), PTS)
 
 
-# 단계 목록을 GUI 가 받는 순서대로 큐브 추적에 넣는다. 처음 HOME 에 선 때(다 만든 때)의 큐브를 따로 돌려준다.
+# 단계 목록을 GUI 가 받는 순서대로 큐브 추적에 넣는다. 다 만들고 정리하기를 기다리는 때의 큐브를 따로 돌려준다.
 def play(planner, steps):
     from fr5_gui.cube_tracker import CubeTracker
     t = CubeTracker((55, 60), AREAS)
@@ -46,7 +46,7 @@ def play(planner, steps):
             t.set_scan(s['area'], s['cubes'])
         elif s['kind'] == 'state' and s['state'] == 'HOME':
             homes += 1
-        if s['kind'] == 'wait' and homes == 1 and built is None:
+        if s['kind'] == 'wait_clear' and built is None:      # 다 만들고 정리하기를 기다리는 때
             built = [(c.label, c.T.copy()) for c in t.cubes if c.area is None]
         t.update(planner.tcp(q), pct)
     return t, built
@@ -141,3 +141,20 @@ def test_belt_running_out_reports_error_and_still_returns_everything(planner):
     assert '벨트에 큐브가 없음' in next(s['warning'] for s in steps if s.get('state') == 'ERROR')
     t, _ = play(planner, steps)
     assert t.held is None and all(c.area is not None for c in t.cubes)
+
+
+# 다 만들면 대기 자리(P_END_WAIT)로 가서 WAIT_CLEAR 로 서고, 정리하기를 기다린 뒤에 회수한다 (12/02).
+def test_built_order_waits_for_cleanup_at_end_wait_pose(planner):
+    steps = planner.plan('RED1', ['red'])
+    kinds = [s['kind'] for s in steps]
+    i = kinds.index('wait_clear')
+    assert steps[i - 1] == {'kind': 'state', 'state': 'WAIT_CLEAR', 'warning': ''}
+    assert steps[i - 2]['kind'] == 'move' and list(steps[i - 2]['q']) == list(planner.end_wait)
+    after = [s['state'] for s in steps[i:] if s['kind'] == 'state']
+    assert after[0] == 'M2_RETURN' and after[-2:] == ['HOME', 'IDLE']
+
+
+# 오류로 끝나면(벨트에 큐브 없음) 기다리지 않고 바로 회수한다.
+def test_failed_order_does_not_wait_for_cleanup(planner):
+    steps = planner.plan('RED2', ['red', 'red'], box=1, belt=[])
+    assert 'wait_clear' not in [s['kind'] for s in steps]

@@ -215,3 +215,8 @@ class Parts:
 
     def home(self):
         self.robot.move_point('P_HOME')
+
+    # 다 만든 뒤 사람이 결과를 보는 동안 서 있을 자리로 간다 (12/02 권오민). 티칭점이 없으면 움직이지 않고 그 자리에 선다.
+    def end_wait(self):
+        if self.pts.get('P_END_WAIT') is not None:
+            self.robot.move_point('P_END_WAIT')

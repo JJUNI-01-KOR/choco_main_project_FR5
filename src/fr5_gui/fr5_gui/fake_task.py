@@ -7,6 +7,9 @@
 #   /task/scan     스캔 결과 JSON (상자 1, 상자 2, 벨트)
 #   /task/grip     잡힘 판정
 # /emergency_stop 에 true 를 받으면 그 자리에서 멈추고, false(해제)를 받을 때까지 풀리지 않는다.
+# 다 만들면 WAIT_CLEAR 로 서서 /task/cleanup (GUI 의 "정리하기")을 기다렸다가 회수한다 (12/02).
+# /task/home 을 받으면 대기 중일 때만 홈 자세로 간다 (12/02. 비상 정지로 멈춘 자리에서 홈으로 돌릴 때 쓴다).
+# /task/gripper_open 을 받으면 대기 중일 때만 그리퍼를 연다 (12/02. 쥐고 멈춘 큐브를 놓을 때 쓴다).
 #
 #   ros2 run fr5_gui fake_task
 #   ros2 run fr5_gui fake_task --ros-args -p shortage:=1      # 색 큐브 1개가 모자라 벨트에서 받는 상황
@@ -21,7 +24,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, String
 
 from fr5_interfaces.msg import TaskCommand, TaskStatus
 
@@ -57,6 +60,9 @@ class FakeTask(Node):
         self.grip_pub = self.create_publisher(Bool, '/task/grip', reliable)
         self.create_subscription(TaskCommand, '/task/command', self.on_command, reliable)
         self.create_subscription(Bool, '/emergency_stop', self.on_estop, reliable)
+        self.create_subscription(Empty, '/task/cleanup', self.on_cleanup, reliable)
+        self.create_subscription(Empty, '/task/home', self.on_home, reliable)
+        self.create_subscription(Empty, '/task/gripper_open', self.on_gripper_open, reliable)
 
         self.joints = list(self.planner.home)
         self.grip = OPEN_PCT
@@ -88,6 +94,35 @@ class FakeTask(Node):
         self.total = len(msg.letters) + len(msg.stack_colors)
         self.get_logger().info(f'주문: {msg.letters} {list(msg.stack_colors)} (mode {msg.mode}), {len(self.steps)}단계')
 
+    # 정리하기. 다 만들고 기다리는 단계(wait_clear)일 때만 받아 다음 단계(회수)로 넘긴다.
+    def on_cleanup(self, msg):
+        if self.step is not None and self.step['kind'] == 'wait_clear':
+            self.step['go'] = True
+            self.get_logger().info('정리하기 받음. 회수를 시작한다')
+        else:
+            self.get_logger().warn('정리하기를 기다리는 중이 아니라 무시한다')
+
+    # 홈으로. 대기 중일 때만 받는다. 상태를 HOME 으로 바꾸고 홈 자세로 간 뒤 IDLE 로 돌아온다.
+    def on_home(self, msg):
+        if self.state != 'IDLE':
+            self.get_logger().warn('대기 중이 아니라 홈 명령을 무시한다')
+            return
+        self.step = None
+        self.done, self.total, self.warning = 0, 0, ''
+        self.steps = [{'kind': 'state', 'state': 'HOME', 'warning': ''},
+                      {'kind': 'move', 'q': list(self.planner.home)},
+                      {'kind': 'state', 'state': 'IDLE', 'warning': ''}]
+        self.get_logger().info('홈으로 이동')
+
+    # 그리퍼 열기. 대기 중일 때만 받는다. 화면에서는 쥐고 있던 큐브가 그 자리에 놓인다.
+    def on_gripper_open(self, msg):
+        if self.state != 'IDLE':
+            self.get_logger().warn('대기 중이 아니라 그리퍼 열기를 무시한다')
+            return
+        self.step = None
+        self.steps = [{'kind': 'grip', 'pct': OPEN_PCT, 'result': None, 'count': 0}]
+        self.get_logger().info('그리퍼 열기')
+
     def on_estop(self, msg):
         if msg.data:
             self.steps, self.step = [], None
@@ -116,6 +151,8 @@ class FakeTask(Node):
         kind = step['kind']
         if kind in ('state', 'scan'):
             return True
+        if kind == 'wait_clear':            # 정리하기가 올 때까지 선다
+            return step.get('go', False)
         u = min(self.elapsed / step['sec'], 1.0)
         if kind == 'move':
             k = 0.5 - 0.5 * math.cos(math.pi * u)       # 천천히 출발해 천천히 멈춘다

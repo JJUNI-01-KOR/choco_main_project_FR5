@@ -70,3 +70,15 @@ def test_scan_areas_have_objects():
     x0, x1, y0, y1 = object_rect(SCAN_AREAS['conv'][1])
     x, y = Points(POINTS_YAML).pose('P_CONV_END_PICK')[:2]
     assert x0 <= x <= x1 and y0 <= y <= y1
+
+
+# 물체 이름은 물체 테두리 바깥에 쓴다 (12/02). 상자는 로봇에서 먼 쪽(-y), 가운데 맞춤.
+def test_label_pos_is_outside_its_object():
+    from fr5_gui.scene_layout import OBJECTS, label_pos
+    for name, x0, x1, y0, y1, _ in OBJECTS:
+        (x, y, _), _ = label_pos(name)
+        assert not (x0 <= x <= x1 and y0 <= y <= y1), name
+    x0, x1, y0, _ = object_rect('상자 1 (글자)')
+    (x, y, _), centered = label_pos('상자 1 (글자)')
+    assert centered and y < y0 and x == (x0 + x1) / 2
+    assert not label_pos('판 1 (글자)')[1]
