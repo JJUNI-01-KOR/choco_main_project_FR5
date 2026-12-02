@@ -9,6 +9,7 @@ class State(str, Enum):
     ERROR = 'ERROR'
     ESTOP = 'ESTOP'
     RECOVER = 'RECOVER'
+    WAIT_CLEAR = 'WAIT_CLEAR'       # 다 만들고 GUI 의 "정리하기" 를 기다리는 중 (12/02 권오민)
     # 모드 1
     M1_SCAN = 'M1_SCAN'
     M1_PUSH = 'M1_PUSH'

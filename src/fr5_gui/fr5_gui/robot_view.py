@@ -3,20 +3,20 @@
 # 로봇 외형은 robot_model.RobotModel 이 fairino_description 의 STL 을 읽어 준다.
 # 그리퍼와 손가락은 gripper_model 이 실측 치수로 만든 모양을 플랜지에 붙여 그린다.
 # 테이블, 상자, 판, 컨베이어는 scene_layout 의 배치도 치수대로 선으로 된 상자로 그린다.
-# points.yaml 의 티칭 점은 노란 점으로 따로 찍는다. 점이 자기 물체 밖에 보이면 배치나 티칭값이 바뀐 것이다.
 # 큐브는 25 mm 상자로 그린다. 글자 큐브는 윗면에 글자를 그려 어느 쪽이 글자 위인지 보이게 하고,
-# 색 큐브는 그 색으로 칠하고 위에 색 이름을 띄운다. 어디에 무엇을 그릴지는 밖(gui_node, cube_tracker)에서 정한다.
+# 색 큐브는 그 색으로 칠한다. 어디에 무엇을 그릴지는 밖(gui_node, cube_tracker)에서 정한다.
+# 물체 이름(상자 1, 판 2 ...)은 물체 위가 아니라 테두리 바깥에 쓴다. 자리는 scene_layout.label_pos 가 정한다.
 #
 # 마우스: 왼쪽 끌기 = 회전, 휠 = 확대, 가운데 끌기 = 이동.
 import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QVector3D
+from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QVector3D
 
 from fr5_gui.gripper_model import DEFAULT_PCT, finger_parts, finger_shift, fixed_parts
 from fr5_gui.robot_model import RobotModel, find_description
-from fr5_gui.scene_layout import OBJECTS, TABLE_Z, TABLES, taught_points
+from fr5_gui.scene_layout import OBJECTS, TABLE_Z, TABLES, label_pos
 
 BG = '#1b1c1f'
 LINK_COLORS = [(0.55, 0.57, 0.62, 1.0)] + [(1.0, 1.0, 1.0, 1.0)] * 6    # 받침만 어둡게. 음영이 들어가 실제로는 회색으로 보인다
@@ -25,7 +25,6 @@ TOOL_Z = 160.0              # 플랜지에서 손가락 끝까지 (공구 1번)
 CUBE = 25.0
 GLYPH_PX = 96               # 글자 큐브 윗면 그림의 한 변 [px]
 GLYPH_COLOR = '#1b1c1f'
-LABEL_COLOR = (228, 230, 234, 255)      # 색 큐브 위에 띄우는 색 이름
 # 한 변 1 짜리 정육면체 (중심이 원점): 꼭짓점 8개, 삼각형 12개, 삼각형마다의 밝기 (윗면이 가장 밝다).
 # 음영 대신 면마다 밝기를 달리해 입체로 보이게 한다.
 _CUBE_V = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)])
@@ -34,7 +33,6 @@ _CUBE_F = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5
 _CUBE_SHADE = [0.55, 0.55, 0.85, 0.85, 0.7, 0.7, 0.7, 0.7, 0.6, 0.6, 1.0, 1.0]
 TABLE_COLOR = (120, 124, 132, 110)
 OBJECT_COLORS = {'판': (115, 190, 140, 255), '상자': (165, 170, 180, 255), '컨베이어': (160, 205, 80, 255)}
-TAUGHT_COLOR = (1.0, 0.85, 0.2, 1.0)
 
 
 # 글자 하나를 그린 그림 (RGBA). GLImageItem 은 data[x, y] 로 읽으므로 그림의 아래쪽이 y = 0 이 되게 뒤집어 둔다.
@@ -53,8 +51,37 @@ def glyph_image(text, px=GLYPH_PX):
     return np.ascontiguousarray(arr[::-1].transpose(1, 0, 2))
 
 
+# 물체 이름표. GLTextItem 은 글자를 항상 점에서 오른쪽으로 쓴다. centered 가 True 면 그 점이 글자의 가로 가운데가 되게 쓴다.
+# 화면에 그릴 때 글자 너비의 절반만큼 왼쪽에서 시작하게 할 뿐이라, 화면을 돌려도 글자는 가로로 읽힌다.
+class NameText(gl.GLTextItem):
+    def __init__(self, centered, **kwds):
+        super().__init__(**kwds)
+        self._centered = centered
+
+    def paint(self):
+        if not self._centered:
+            return super().paint()
+        text, self.text = self.text, ''         # 부모가 그리지 않게 비워 두고 직접 그린다
+        try:
+            from OpenGL.GL import GL_MODELVIEW_MATRIX, GL_PROJECTION_MATRIX, glGetDoublev
+            self.setupGLState()
+            view = self.view()
+            at = self._GLTextItem__project(self.pos, glGetDoublev(GL_MODELVIEW_MATRIX),
+                                           glGetDoublev(GL_PROJECTION_MATRIX), [0, 0, view.width(), view.height()])
+            at.setY(view.height() - at.y())
+            at.setX(at.x() - QFontMetricsF(self.font).horizontalAdvance(text) / 2)
+            painter = QPainter(view)
+            painter.setPen(self.color)
+            painter.setFont(self.font)
+            painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+            painter.drawText(at, text)
+            painter.end()
+        finally:
+            self.text = text
+
+
 class RobotView(gl.GLViewWidget):
-    # pts: fr5_task.points.Points (없으면 티칭 점은 찍지 않는다).
+    # pts: 쓰지 않는다 (전에는 티칭 점을 노란 점으로 찍었다. 12/02 에 없앰). 부르는 쪽을 그대로 두려고 남겼다.
     def __init__(self, pts=None, parent=None):
         super().__init__(parent)
         desc = find_description()
@@ -92,13 +119,9 @@ class RobotView(gl.GLViewWidget):
         for label, x0, x1, y0, y1, height in OBJECTS:
             color = next(c for key, c in OBJECT_COLORS.items() if label.startswith(key))
             self._add_box((x0, y0, TABLE_Z), (x1 - x0, y1 - y0, height), color)
-            self.addItem(gl.GLTextItem(pos=((x0 + x1) / 2, (y0 + y1) / 2, TABLE_Z + height + 30),
-                                       text=label, color=(225, 225, 225, 255), font=QFont('Sans', 11)))
-        if pts is not None:
-            taught = taught_points(pts)
-            if taught:
-                self.addItem(gl.GLScatterPlotItem(pos=np.array([xyz for _, xyz in taught], dtype=float),
-                                                  size=9, color=TAUGHT_COLOR))
+            pos, centered = label_pos(label)
+            short = label.split(' (')[0]        # 화면에는 괄호 앞까지만 쓴다: '상자 1 (글자)' → '상자 1'
+            self.addItem(NameText(centered, pos=pos, text=short, color=(225, 225, 225, 255), font=QFont('Sans', 11)))
         self.set_joints([0, -90, 90, -90, -90, 0])
 
     # 삼각형 배열 (N, 3, 3) 을 제 색 그대로의 면으로 그리고 그 항목을 돌려준다.
@@ -141,7 +164,7 @@ class RobotView(gl.GLViewWidget):
             self.set_joints(self._joints)
 
     # 큐브를 그린다. cubes: [(id, 글, 색 '#rrggbb', 글자 큐브인지, 자세 4x4)], base 좌표 mm.
-    #   글자 큐브면 글을 윗면에 그리고, 아니면 글을 큐브 위에 띄운다 (빈 글이면 띄우지 않는다).
+    #   글자 큐브면 글을 윗면에 그린다. 색 큐브는 색으로만 구분하고 글은 띄우지 않는다 (12/02: 색 이름이 서로 겹쳐서 없앰).
     # 목록에 없는 id 의 큐브는 지우고, 있던 큐브는 자리만 옮긴다.
     def set_cubes(self, cubes):
         alive = set()
@@ -156,8 +179,6 @@ class RobotView(gl.GLViewWidget):
             parts['mesh'].setTransform(pg.Transform3D(T))
             if parts['face'] is not None:
                 parts['face'].setTransform(pg.Transform3D(T @ parts['face_local']))
-            if parts['label'] is not None:
-                parts['label'].setData(pos=tuple(T[:3, 3] + [0, 0, CUBE]))
         for cid in [c for c in self._cubes if c not in alive]:
             self._drop_cube(cid)
 
@@ -169,7 +190,7 @@ class RobotView(gl.GLViewWidget):
         mesh = gl.GLMeshItem(meshdata=gl.MeshData(vertexes=_CUBE_V * CUBE, faces=_CUBE_F, faceColors=face_colors),
                              smooth=False, shader=None, glOptions='opaque')
         self.addItem(mesh)
-        parts = {'mesh': mesh, 'face': None, 'label': None}
+        parts = {'mesh': mesh, 'face': None}
         if is_letter and text:
             if text not in self._glyphs:
                 self._glyphs[text] = glyph_image(text)
@@ -178,14 +199,11 @@ class RobotView(gl.GLViewWidget):
             parts['face_local'] = np.array([[k, 0, 0, -CUBE / 2], [0, k, 0, -CUBE / 2],
                                             [0, 0, 1, CUBE / 2 + 0.3], [0, 0, 0, 1]])   # 윗면에서 0.3 mm 띄운다
             self.addItem(parts['face'])
-        elif text:
-            parts['label'] = gl.GLTextItem(text=text, color=LABEL_COLOR, font=QFont('Sans', 9, QFont.Bold))
-            self.addItem(parts['label'])
         return parts
 
     def _drop_cube(self, cid):
         parts = self._cubes.pop(cid, None)
         if parts is not None:
-            for key in ('mesh', 'face', 'label'):
+            for key in ('mesh', 'face'):
                 if parts[key] is not None:
                     self.removeItem(parts[key])

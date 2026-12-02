@@ -7,7 +7,11 @@
   parts.return_stack(layers)         -> .ok, .status           탑을 상자 2 로 회수 (권오민 파트)
   parts.return_letters()             -> .ok, .status           판 1 에 놓은 글자를 상자 1 로 회수 (권오민 파트)
   parts.home()
+  parts.end_wait()                                               다 만든 뒤 기다릴 자리로 (없어도 된다)
 step(state, add=0) 은 parts 가 지금 무엇을 하는지 알릴 때 부른다. add 는 방금 끝낸 큐브 수.
+
+다 만든 뒤 (12/02 권오민): wait_clear 를 주면 대기 자리로 가서 WAIT_CLEAR 를 알리고, GUI 의 "정리하기" 가 올 때까지
+기다렸다가 회수한다. 안 주면 전처럼 hold_s 초만 보여 주고 회수한다. 오류로 끝났을 때는 기다리지 않고 바로 회수한다.
 
 오류 처리 (통합설계): 하나라도 실패하면 판 2 의 탑과 판 1 의 글자를 상자로 되돌리고 홈으로 간다.
 회수는 탑 → 글자 순서다 (판 2 가 상자 2 옆이라 먼저 치우고, 글자 회수가 끝나면 로봇이 P_HOME 에 선다).
@@ -73,11 +77,12 @@ def parse_order(letters, stack_colors):
 
 
 class OrderFlow:
-    def __init__(self, parts, report=None, log=print, max_other=6, hold_s=0.0, sleep=time.sleep):
+    def __init__(self, parts, report=None, log=print, max_other=6, hold_s=0.0, sleep=time.sleep, wait_clear=None):
         """report(state, done, total, warning): 상태가 바뀔 때마다 부른다 (/task/status 로 나간다).
 
         max_other: 벨트에서 주문 색이 아닌 큐브를 이만큼 넘게 걸러내면 포기한다.
-        hold_s: 다 만든 뒤 회수하기 전에 결과를 보여 주는 시간.
+        hold_s: 다 만든 뒤 회수하기 전에 결과를 보여 주는 시간. wait_clear 가 있으면 쓰지 않는다.
+        wait_clear: 정리 신호가 올 때까지 막혀 있는 함수 (task_manager.wait_clear). 주면 hold_s 대신 이것을 기다린다.
         """
         self.parts = parts
         self.report = report or (lambda state, done, total, warning: None)
@@ -85,6 +90,7 @@ class OrderFlow:
         self.max_other = max_other
         self.hold_s = hold_s
         self.sleep = sleep
+        self.wait_clear = wait_clear
         self.state, self.done, self.total, self.warning = 'IDLE', 0, 0, ''
 
     def step(self, state, add=0, warning=None):
@@ -105,6 +111,13 @@ class OrderFlow:
             self.log(f'오류: {problem} → 탑을 되돌리고 홈으로')
             result.status, result.message = ERROR, problem
             self.step('ERROR', warning=problem)
+        elif do_return and self.wait_clear is not None:
+            end_wait = getattr(self.parts, 'end_wait', None)
+            if end_wait is not None:
+                end_wait()                  # 대기 자리에 선 뒤에 알린다 (가는 중에는 정리하기가 안 눌리게)
+            self.step('WAIT_CLEAR')
+            self.log('다 만듦. GUI 의 정리하기를 기다린다')
+            self.wait_clear()
         elif self.hold_s > 0 and do_return:
             self.sleep(self.hold_s)
 

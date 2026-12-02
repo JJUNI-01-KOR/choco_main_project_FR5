@@ -82,6 +82,9 @@ class FakeParts:
     def home(self):
         self.calls.append('home')
 
+    def end_wait(self):
+        self.calls.append('end_wait')
+
 
 def flow(parts, **kw):
     seen = []
@@ -289,3 +292,38 @@ def test_without_measure_keeps_fixed_pitch():
     conv._place_on_stack(1)
     conv._place_on_stack(2)
     assert abs(placed_z(lines, 2) - (pts.pose('P_STACK2')[2] + float(pts['STACK_PITCH']))) < 0.06
+
+
+# ---------------------------------------------------------------- 정리하기 (12/02 권오민)
+# wait_clear 를 주면: 다 만든 뒤 대기 자리로 가고, WAIT_CLEAR 를 알리고, 정리 신호를 기다린 뒤에 회수한다.
+def test_built_order_waits_for_cleanup_before_returning():
+    parts = FakeParts(box=2)
+    waited = []
+    f, seen = flow(parts, wait_clear=lambda: waited.append(list(parts.calls)), hold_s=5.0,
+                   sleep=lambda s: waited.append(('sleep', s)))
+    result = f.run(Order('RED', '2', 'red', 2))
+    assert result.ok and result.returned
+    assert parts.calls == ['letters', 'supply', 'end_wait', 'return2', 'return_letters', 'home']
+    assert waited == [['letters', 'supply', 'end_wait']]        # 대기 자리에 선 뒤 한 번 기다림. hold_s 는 안 씀
+    states = [s[0] for s in seen]
+    assert states.index('WAIT_CLEAR') < states.index('M2_RETURN')
+    assert ('WAIT_CLEAR', 6, 6, '') in seen
+
+
+# 오류로 끝나면 기다리지 않고 바로 회수한다.
+def test_failed_order_returns_without_waiting_for_cleanup():
+    parts = FakeParts(box=1, belt=())           # 1개 모자라고 벨트에도 없음
+    waited = []
+    f, seen = flow(parts, wait_clear=lambda: waited.append(1))
+    result = f.run(Order('', '', 'red', 2))
+    assert not result.ok and waited == [] and 'end_wait' not in parts.calls
+    assert 'WAIT_CLEAR' not in [s[0] for s in seen]
+
+
+# 회수하지 않는 실행(do_return=False)은 기다리지도 않는다.
+def test_no_return_means_no_waiting():
+    parts = FakeParts(box=1)
+    waited = []
+    f, seen = flow(parts, wait_clear=lambda: waited.append(1))
+    f.run(Order('', '', 'red', 1), do_return=False)
+    assert waited == [] and 'end_wait' not in parts.calls

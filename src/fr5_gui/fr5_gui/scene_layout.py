@@ -67,3 +67,22 @@ def misplaced_points(pts):
         if not (x0 <= x <= x1 and y0 <= y <= y1):
             out.append((name, TAUGHT_ON[name], (x, y)))
     return out
+
+
+LABEL_GAP = 45.0        # 물체 이름을 물체 테두리에서 띄우는 거리 [mm]
+
+
+# 물체 이름을 쓸 자리 (12/02). 반환: ((x, y, z), 그 점이 글자의 가로 가운데인지).
+# 물체 위에 띄우면 큐브나 로봇 팔과 겹쳐서, 판처럼 로봇에서 먼 쪽 테두리 바깥에 쓴다.
+#   판(로봇 앞, -x)  : 먼 쪽 테두리 밖 (-x). 그 점에서 오른쪽으로 쓴다
+#   상자(-y)         : 로봇에서 먼 쪽 테두리 밖 (-y). 상자를 마주 보면(로봇 쪽에서 상자를 보면) 상자 위쪽에 가로로 놓인다.
+#                      상자 가운데에 맞춰 쓴다
+#   컨베이어(+y)     : 오른쪽 테두리 밖 (+y). 그 점에서 오른쪽으로 쓴다
+def label_pos(name):
+    x0, x1, y0, y1 = object_rect(name)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    if abs(cx) > abs(cy):
+        return (x0 - LABEL_GAP, cy, TABLE_Z), False
+    if cy < 0:
+        return (cx, y0 - LABEL_GAP, TABLE_Z), True
+    return (cx, y1 + LABEL_GAP, TABLE_Z), False

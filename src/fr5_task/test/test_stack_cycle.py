@@ -111,23 +111,22 @@ def packed_box():
     return [(xs[1] + 40.0 * i, ys[1] + 40.0 * k) for i in range(7) for k in range(7)]
 
 
-# 상자 2 가 꽉 차 있으면 공급이 집었던 자리로 되돌린다.
-def test_full_box_returns_cube_to_where_it_was_picked():
+# 상자 2 가 꽉 차 있으면 공급이 집었던 자리가 비어 있어도 거기로 되돌리지 않고, 탑에 도로 올려놓는다 (12/02).
+def test_full_box_does_not_return_cube_to_where_it_was_picked():
     far = (-1000.0, -1000.0)                                # 집었던 자리 근처에는 큐브가 없다
     result, lines, _, _ = run([[Y1], []], ['yellow'], box=lambda done: packed_box() + [far])
-    assert result.returned.ok
-    x, y = result.supplied.pick_history[0]
-    assert f'P[{x:.1f}, {y:.1f}, ' in drops(lines)[0]
+    assert result.returned.status == NO_SPACE and not result.ok
+    assert not drops(lines) and any('(도로 놓기)' in line for line in lines)
 
 
-# 상자 2 가 꽉 차 있고 집었던 자리도 막혔으면 든 큐브를 탑에 도로 올려놓고 끝낸다.
+# 상자 2 가 꽉 차 있으면 든 큐브를 탑에 도로 올려놓고 끝낸다.
 def test_full_box_puts_cube_back_on_the_stack():
     result, lines, _, _ = run([[Y1], []], ['yellow'], box=lambda done: packed_box() + list(done.pick_history))
     assert result.returned.status == NO_SPACE and not result.ok
     assert not drops(lines) and any('(도로 놓기)' in line for line in lines)
 
 
-# 든 뒤에 찍어 보니 넓은 곳은 없지만 집었던 자리가 비어 있으면 거기로 간다. 두 층이면 층마다 다시 찍는다.
+# 두 층이면 큐브를 들 때마다 상자를 다시 찍는다 (층마다 한 번).
 def test_two_layers_scan_once_per_layer_after_each_pick():
     looks = []
     result, lines, _, _ = run([[Y1, Y2], [Y2], []], ['yellow', 'yellow'], box=lambda done: looks.append(1) or [])

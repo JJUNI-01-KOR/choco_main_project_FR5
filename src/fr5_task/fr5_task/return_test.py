@@ -8,7 +8,7 @@
 #   ros2 run fr5_task return_test --ros-args -p layers:=3
 #   # 공급(supply_test)이 집었던 자리에 되돌려 놓기 (records/pick_history.json)
 #   ros2 run fr5_task return_test --ros-args -p layers:=2 -p use_history:=true
-#   # 상자 2 를 찍어 빈 곳에 놓기 (vision_node 가 켜져 있어야 한다. 넓은 곳이 모자라면 집었던 자리).
+#   # 상자 2 를 찍어 빈 곳에 놓기 (vision_node 가 켜져 있어야 한다. 넓은 곳이 모자라면 좁은 곳, 그것도 없으면 멈춘다).
 #   # 바로 탑을 집고, 큐브를 든 채 상자 2 를 찍는다 (층마다)
 #   ros2 run fr5_task return_test --ros-args -p layers:=3 -p scan:=true -p use_history:=true
 #   # 판 1 에 배열된 RED1 을 상자 1 로 (P_BOX1_DROP 티칭이 있어야 한다)
