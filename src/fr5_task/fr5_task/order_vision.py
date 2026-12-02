@@ -159,6 +159,7 @@ class Vision:
         def correct_stack(layer):
             try:
                 self._exposure(fixed=True)
+                time.sleep(float(pts.get('STACK_FIX_SETTLE_S', 0.0)))   # 로봇이 완전히 멈춘 뒤 찍는다 (12/02)
                 self._flush()
                 frames, bgr = [], None
                 for _ in range(FRAMES):
