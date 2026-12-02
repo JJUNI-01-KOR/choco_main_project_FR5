@@ -9,6 +9,10 @@
 #   - 놓을 자리는 여기서 정하지 않는다. 로봇이 연 자리가 곧 놓인 자리다.
 # 잡힘 판정은 로봇(robot_io.grip_ok)이 /task/grip 으로 알려 주는 값을 쓴다. 그 토픽이 한 번도 오지 않으면
 # 그리퍼 위치값이 성공 범위(GRIP_OK_RANGE) 안에서 멈췄는지로 대신 판정한다.
+# % 로 판정할 때는 세 가지가 다 맞아야 잡은 것으로 본다 (12/02. 밀기 때 회색 큐브가 생겨 공중에 뜨던 문제):
+#   - 값이 범위 안에서 SETTLE_S 초 넘게 머문다. 밀려고 0 % 로 닫거나 다시 벌릴 때는 범위를 지나가기만 한다
+#   - 손이 그 자리에서 내려왔다 (DIP_RISE_MM 이상). 집기는 늘 위에서 내려가서 한다. 높은 데서 닫고 벌리는 것은 집기가 아니다
+#   - 부르는 쪽이 막지 않았다 (update 의 can_grab. GUI 는 밀기 상태일 때 막는다)
 import json
 import math
 import time
@@ -19,8 +23,9 @@ import numpy as np
 COLOR_NAMES = ('red', 'orange', 'yellow', 'green', 'blue', 'purple')
 NEAR_MM = 40.0          # 잡을 때 손끝에서 이 거리 안의 큐브만 잡은 것으로 본다
 RELEASE_OVER = 3.0      # 성공 범위 위쪽 끝보다 이만큼 [%] 더 열리면 놓은 것으로 본다
-SETTLE_COUNT = 2        # % 로 판정할 때: 성공 범위 안의 값이 이 횟수만큼 이어지고
-SETTLE_STEP = 1.0       # 직전 값과 이만큼 [%] 이내로 같아야 멈춘 것으로 본다
+SETTLE_S = 0.4          # % 로 판정할 때: 성공 범위 안의 값이 이 시간 [초] 넘게 이어지고
+SETTLE_STEP = 1.0       # 그동안 직전 값과 이만큼 [%] 이내로 같아야 멈춘 것으로 본다
+#                         (12/02 전에는 두 번 연속이면 됐다. 그리퍼 값은 관절 값보다 드물게 바뀌어, 지나가는 중에도 같은 값이 두 번 왔다)
 # 잡힘·놓음을 알았을 때 손은 이미 올라가고 있다 (12/01 실물: 그리퍼 값이 늦게 와서 큐브가 손끝 아래 한 칸에 매달려 보였다).
 # 그래서 지금 자세가 아니라, 지금 자리에서 곧게 오르내린 동안(옆으로 SAME_SPOT_MM 이내, 최근 LOOKBACK_S 초)
 # 손끝이 가장 낮았던 자세를 집은(놓은) 자세로 본다. 로봇은 집거나 놓은 뒤 곧게 위로 올라간다.
@@ -85,7 +90,7 @@ class CubeTracker:
         self._use_pct = True        # /task/grip 을 받기 전까지는 % 로 잡힘을 판정한다
         self._armed = True          # 그리퍼가 한 번 열린 뒤에만 % 판정으로 잡는다
         self._last_pct = None
-        self._in_range = 0
+        self._steady_since = None   # 값이 성공 범위 안에서 멈춰 있기 시작한 시각 (아니면 None)
 
     # area 구역의 큐브를 스캔 결과 items(parse_scan 의 목록)로 통째로 바꾼다. 쥐고 있는 큐브는 그대로 둔다.
     def set_scan(self, area, items):
@@ -99,7 +104,8 @@ class CubeTracker:
 
     # 새 손끝 자세 tcp (4x4) 와 그리퍼 위치 pct [%] 가 올 때마다 부른다. pct 는 모르면 None.
     # now: 이 값을 받은 시각 [초] (시험용. 안 주면 지금).
-    def update(self, tcp, pct, now=None):
+    # can_grab: False 면 % 로 잡힘을 판정하지 않는다 (밀기처럼 손가락을 닫고 움직이는 동안).
+    def update(self, tcp, pct, now=None, can_grab=True):
         now = time.monotonic() if now is None else now
         self._tcp = np.array(tcp, dtype=float)
         self._trail.append((now, self._tcp))
@@ -117,10 +123,13 @@ class CubeTracker:
             if self.held is not None:
                 self._release()
         in_range = self.low <= pct <= self.high
-        self._in_range = self._in_range + 1 if in_range else 0
         still = self._last_pct is not None and abs(pct - self._last_pct) < SETTLE_STEP
-        if (self._use_pct and self._armed and self.held is None
-                and self._in_range >= SETTLE_COUNT and still):
+        if not (in_range and can_grab):
+            self._steady_since = None
+        elif self._steady_since is None or not still:
+            self._steady_since = now            # 범위에 막 들어왔거나 아직 움직이는 중: 여기서부터 다시 잰다
+        if (self._use_pct and self._armed and self.held is None and self._steady_since is not None
+                and now - self._steady_since >= SETTLE_S and self._came_down()):
             self._attach()
         self._last_pct = pct
 
@@ -156,6 +165,20 @@ class CubeTracker:
             else:
                 peak = max(peak, z)
         return best
+
+    # 손이 지금 자리에서 내려온 적이 있는지 (최근 LOOKBACK_S 초, 옆으로 SAME_SPOT_MM 이내에서 DIP_RISE_MM 이상).
+    # 집을 때는 접근 높이(80 mm 위)에서 곧게 내려간다. 스캔 자세에서 닫거나, 밀고 올라온 자리에서 벌리는 것은 여기서 걸러진다.
+    # 값을 늦게 알아 손이 이미 올라가고 있어도 된다: 가장 낮았던 데보다 앞서 높이 있었으면 내려온 것이다.
+    def _came_down(self):
+        low = self._tcp[2, 3]
+        for _, T in reversed(self._trail):
+            if np.linalg.norm(T[:2, 3] - self._tcp[:2, 3]) > SAME_SPOT_MM:
+                break
+            z = T[2, 3]
+            if z >= low + DIP_RISE_MM:
+                return True
+            low = min(low, z)
+        return False
 
     # 집은 자세에서 가장 가까운 큐브를 손에 붙인다. 가까운 큐브가 없으면 모르는 큐브를 만들어 붙인다.
     # 큐브는 집은 자세의 손끝을 기준으로 붙는다 (그 뒤 손이 올라갔어도 손가락 사이에 그려진다).

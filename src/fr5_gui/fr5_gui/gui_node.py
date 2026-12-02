@@ -50,6 +50,7 @@ COLORS = {
 MAX_LAYERS = 3
 MODE_BOTH = getattr(TaskCommand, 'MODE_BOTH', 3)    # 통합 주문. msg 에 추가되기 전에는 3 을 쓴다
 STATUS_TIMEOUT = 2.0        # 이 시간 [초] 동안 /task/status 가 없으면 연결 끊김으로 본다
+PUSH_STATES = ('M1_PUSH', 'M2_PUSH')    # 손가락을 닫고 큐브를 미는 상태
 READY_STATES = ('IDLE',)    # 새 주문을 받을 수 있는 상태
 LOG_MAX = 500               # 알림 기록 줄 수 상한
 VIEW_PERIOD_MS = 40         # 로봇 화면을 고치는 주기 (초당 25회)
@@ -602,7 +603,9 @@ class MainWindow(QMainWindow):
             self._joints_seq = self.ros.joints_seq
             if self.ros.gripper is not None:
                 self.view.set_gripper(self.ros.gripper)
-            self.tracker.update(self.view.tcp_matrix(), self.ros.gripper)
+            # 밀기 중에는 손가락을 닫고 움직인다. 그리퍼 값으로 잡힘을 판정하지 않는다 (12/02: 회색 큐브가 생겨 공중에 떴다)
+            self.tracker.update(self.view.tcp_matrix(), self.ros.gripper,
+                                can_grab=self.state not in PUSH_STATES)
         if self.tracker.version != self._cubes_version:
             self._cubes_version = self.tracker.version
             self.view.set_cubes(self.cube_shapes())
