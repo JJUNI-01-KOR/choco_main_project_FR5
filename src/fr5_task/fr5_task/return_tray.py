@@ -180,6 +180,10 @@ class ReturnTray:
     def _v(self, key, slow=False):
         return speed(self.robot, self.pts, key, slow)
 
+    # 회수 전용 속도. 설정에 없으면 공용 키 값을 쓴다 (12/02. 글자·쌓기의 내려가기 속도는 그대로 둔다).
+    def _v_return(self, key, fallback, slow=False):
+        return self._v(key if self.pts.get(key) is not None else fallback, slow)
+
     # layer 층 큐브를 집는 자세 = 쌓을 때 놓은 자세 = P_STACK2 + (layer - 1) x STACK_PITCH.
     def stack_pose(self, layer):
         pitch = float(self.pts.get('STACK_PITCH', 25.0))
@@ -436,7 +440,8 @@ class ReturnTray:
                 self.robot.open()
             else:
                 self.robot.gripper(item.open_pct, what='gripper open')
-            self.robot.movel(item.pick, vel=self._v('VEL_PICK_DOWN', slow=True), what=f'{item.name} (집기)')
+            self.robot.movel(item.pick, vel=self._v_return('VEL_RETURN_PICK_DOWN', 'VEL_PICK_DOWN', slow=True),
+                             what=f'{item.name} (집기)')
             self.robot.close_grip()
             self.robot.movel(item.above, vel=self._v('VEL_LIFT', slow=True), what=f'{item.name} 위 (들기)')
             if self.robot.grip_ok():
@@ -460,7 +465,8 @@ class ReturnTray:
                 return status
         above = offset_pose(drop, dz=DROP_APPROACH_DZ)
         self.robot.movel(above, vel=self._v('VEL_CARRY'), what=f'놓을 자리 {n + 1} 위')
-        self.robot.movel(drop, vel=self._v('VEL_PLACE_DOWN', slow=True), what=f'놓을 자리 {n + 1}')
+        self.robot.movel(drop, vel=self._v_return('VEL_RETURN_PLACE_DOWN', 'VEL_PLACE_DOWN', slow=True),
+                         what=f'놓을 자리 {n + 1}')
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
         self._placed.append((drop[0], drop[1]))
         self.robot.movel(above, vel=self._v('VEL_PLACE_UP'), what=f'놓을 자리 {n + 1} 위 (후퇴)')
@@ -478,6 +484,7 @@ class ReturnTray:
             if item.via_back is not None:
                 self.robot.move_point(item.via_back, vel=carry)
             self.robot.movel(item.above, vel=carry, what=f'{item.name} 위 (도로 놓기)')
-        self.robot.movel(item.pick, vel=self._v('VEL_PLACE_DOWN', slow=True), what=f'{item.name} (도로 놓기)')
+        self.robot.movel(item.pick, vel=self._v_return('VEL_RETURN_PLACE_DOWN', 'VEL_PLACE_DOWN', slow=True),
+                         what=f'{item.name} (도로 놓기)')
         self.robot.open(speed=self.pts.get('PLACE_OPEN_SPEED_PCT', 10))
         self.robot.movel(item.above, vel=self._v('VEL_PLACE_UP'), what=f'{item.name} 위 (도로 놓고 후퇴)')
