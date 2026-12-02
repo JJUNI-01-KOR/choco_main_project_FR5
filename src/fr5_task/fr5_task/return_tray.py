@@ -5,7 +5,7 @@
 #   return_letters(word, digit) : 판 1 에 배열된 글자를 상자 1 로 (P_BOX1_DROP 티칭이 있어야 한다)
 #     집을 자리는 배열과 같은 계산(letter_layout.layout)에서 받는다. 손목도 놓을 때와 같은 PLACE_RZ_DEG.
 #     상자 1 의 큐브 좌표(occupied)를 주면 상자 전체에서 넓은 빈 곳을 골라 놓고,
-#     모자라면 나열 때 집었던 자리(picked)에 집었던 손목 각도로 놓는다 (11/27 실물 상자: 큐브 19개가 흩어져 있음).
+#     모자라면 좁은 빈 곳(35 mm), 그것도 없으면 놓지 않고 멈춘다 (12/02. 전에는 집었던 자리 picked 에 도로 놓았다).
 #
 # 큐브 하나의 흐름:
 #   접근점 → 내려가 집기 → 다시 올라와 파지 확인 → 상자 위(놓을 자리 위)로 → 내려가 놓기 → 올라오기
@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 
 from .letter_layout import layout
 from .letter_place import TRAVEL_Z_DEFAULT
+from .letter_pose import finger_axis_deg
 from .robot_io import offset_pose
 
 OK = 'OK'
@@ -41,10 +42,13 @@ BOX1_DROP_OFFSETS = [(0.0, 0.0), (60.0, 0.0), (120.0, 0.0), (180.0, 0.0),
 # 놓을 자리 중심에서 이 거리 [mm] 안에 큐브가 있으면 그 자리는 쓰지 않는다.
 # 큐브 반쪽 12.5 + 옆 큐브 대각선 반쪽 17.7 + 손가락 두께 15.
 DROP_CLEAR_MM = 45.0
+# 45 mm 자리가 없을 때 쓰는 좁은 자리 (12/02). 큐브끼리는 닿지 않는 거리다 (큐브 반쪽 12.5 + 옆 큐브 대각선 반쪽 17.7 = 30.2).
+# 손가락이 내려가는 쪽은 그대로 DROP_CLEAR_MM 이 비어 있어야 한다 (finger_free).
+DROP_CLEAR_MIN_MM = 35.0
+# 손가락이 내려가는 띠의 반폭 [mm]: 손가락 폭 반 10 + 옆 큐브 대각선 반쪽 17.7.
+FINGER_ACROSS_MM = 28.0
 DROP_WALL_MM = 25.0             # 넓은 빈 곳을 찾을 때 벽에 붙은 큐브 중심 자리에서 안쪽으로 띄우는 거리 [mm]
 DROP_GRID_MM = 5.0              # 넓은 빈 곳을 찾는 격자 간격 [mm]
-# 집었던 자리에 되돌릴 때: 그 자리 중심에서 이 거리 [mm] 안에 큐브가 있으면 겹치므로 놓지 않는다.
-DROP_BACK_CLEAR_MM = 30.0
 # 스캔으로 빈 것을 확인한 상자 2 자리에 놓을 때, 바닥에서 집는 높이(Z_TRAY_PICK)보다 띄우는 높이 [mm].
 DROP_HEIGHT_CLEAR = 5.0
 CUBE_MM = 25.0                  # 큐브 한 변
@@ -82,12 +86,25 @@ def gap_text(x, y, occupied):
     return '상자에 큐브 없음' if math.isinf(gap) else f'가장 가까운 큐브 {gap:.0f} mm'
 
 
+# p (x, y) 에 큐브를 놓을 때 손가락이 옆 큐브에 닿지 않는지 본다.
+#   axis_deg : 손가락이 닫히는 축의 base 각도 (letter_pose.finger_axis_deg)
+# 닫히는 축 방향으로 along [mm] 안, 그 옆으로 across [mm] 안에 큐브 중심이 있으면 닿는다.
+def finger_free(p, taken, axis_deg, along=DROP_CLEAR_MM, across=FINGER_ACROSS_MM):
+    c, s = math.cos(math.radians(axis_deg)), math.sin(math.radians(axis_deg))
+    for ox, oy in taken:
+        dx, dy = ox - p[0], oy - p[1]
+        if abs(dx * c + dy * s) < along and abs(-dx * s + dy * c) < across:
+            return False
+    return True
+
+
 # 상자 안에서 빈 곳의 한가운데를 넓은 곳부터 count 곳까지 고른다. 고른 곳도 큐브로 쳐서 다음 곳을 고른다.
 # 가장 넓은 곳의 여유가 clear [mm] 에 못 미치면 거기서 그친다 (count 보다 적게 돌려줄 수 있다).
 #   corners : 네 모서리에 붙인 큐브 중심 [(x, y)] x 4 (BOX1_CORNER_CUBES). 큐브 중심이 갈 수 있는 범위다
+#   ok      : (p, taken) -> bool. 주면 이 조건에 맞는 점만 고른다 (좁은 자리의 손가락 확인)
 # 여유 = 큐브와 벽 중 가까운 쪽까지의 거리. 벽도 큐브처럼 쳐야 빈 곳의 가운데가 나온다 (큐브만 보면 벽 쪽으로 붙는다, 11/27).
 # 벽까지는 "벽에 붙은 큐브의 중심" 까지로 잰다: 큐브 중심 범위의 가장자리까지 거리 + 큐브 한 변(25).
-def widest_spots(corners, occupied, count, clear, margin=DROP_WALL_MM, step=DROP_GRID_MM):
+def widest_spots(corners, occupied, count, clear, margin=DROP_WALL_MM, step=DROP_GRID_MM, ok=None):
     xs, ys = sorted(c[0] for c in corners), sorted(c[1] for c in corners)
     lo_x, hi_x, lo_y, hi_y = xs[1], xs[2], ys[1], ys[2]
     x0, x1, y0, y1 = lo_x + margin, hi_x - margin, lo_y + margin, hi_y - margin
@@ -100,7 +117,10 @@ def widest_spots(corners, occupied, count, clear, margin=DROP_WALL_MM, step=DROP
 
     taken, out = list(occupied), []
     while grid and len(out) < count:
-        best = max(grid, key=lambda p: room(p, taken))
+        cand = grid if ok is None else [p for p in grid if ok(p, taken)]
+        if not cand:
+            break
+        best = max(cand, key=lambda p: room(p, taken))
         if room(best, taken) < clear:
             break
         out.append(best)
@@ -197,7 +217,7 @@ class ReturnTray:
     # 탑 전체를 되돌린다. layers: 지금 쌓여 있는 층 수 (1~3). 맨 위층부터 1층까지 차례로.
     # drop_xy: 놓을 자리 [(x, y), ...] (공급의 pick_history). 뒤에서부터 쓴다. 모자라면 P_BOX2_DROP 쪽 자리를 쓴다.
     # occupied: 상자 2 에 지금 있는 큐브 중심 [(x, y)] (스캔 결과). 주면 글자 회수와 같은 순서로 자리를 고른다:
-    #           넓은 빈 곳 → 모자라면 집었던 자리(drop_xy) → 그것도 막혔으면 움직이지 않고 NO_SPACE.
+    #           넓은 빈 곳 → 모자라면 좁은 빈 곳 → 그것도 없으면 움직이지 않고 NO_SPACE (choose_spots).
     # rescan  : () -> [(x, y)] 또는 None. 주면 큐브를 들 때마다 상자 2 를 다시 찍어 그 큐브의 자리를 새로 정한다
     #           (그 사이 큐브가 굴렀거나 사람이 옮겨도 따라간다). 자리가 없으면 탑에 도로 올려놓고 멈춘다.
     #           rescan 만 주고 occupied 를 안 주면 시작 전 스캔 없이 바로 탑을 집으러 간다 (11/27: 회수를 누르면 바로 집기).
@@ -232,7 +252,7 @@ class ReturnTray:
 
     # 지금 쥐고 있는 큐브를 상자 2 의 빈 곳에 놓는다 (탑을 거치지 않는 시험용. 상자 2 에서 집어 상자 2 안에서 옮길 때).
     #   rescan : () -> [(x, y)] 또는 None. 큐브를 쥔 채 상자 2 를 찍는다
-    #   back   : (x, y) 그 큐브를 집었던 자리. 넓은 빈 곳이 없으면 여기에 도로 놓는다
+    #   back   : (x, y) 그 큐브를 집었던 자리. 12/02 부터 쓰지 않는다 (부르는 쪽을 그대로 두려고 받기만 한다)
     # 반환: OK, NO_SPACE(놓을 곳 없음), NO_VISION(카메라 답 없음). OK 가 아니면 큐브를 쥔 채 스캔 자세에 서 있다.
     def drop_held_in_box2(self, rescan, back=None):
         self._placed = []
@@ -252,7 +272,8 @@ class ReturnTray:
     def stack_drops(self, order, occupied, back):
         offsets = self.pts.get('RETURN_DROP_OFFSETS', DROP_OFFSETS)
         fixed = [tuple(self.drop_pose(n)[:2]) for n in range(len(offsets))]
-        chosen = self.choose_spots(order, occupied, self.pts.get('BOX2_CORNER_CUBES'), fixed, back, '층')
+        chosen = self.choose_spots(order, occupied, self.pts.get('BOX2_CORNER_CUBES'), fixed, back, '층',
+                                   rz=self.pts.pose('P_BOX2_DROP')[5])
         if chosen is None:
             return None
         drops = []
@@ -316,12 +337,11 @@ class ReturnTray:
         return result
 
     # 글자 회수: 되돌릴 자리 번호 chosen 마다 상자 1 에 놓을 자세를 정한다. 자리가 모자라면 None.
-    # 집었던 자리에 놓을 때는 집었던 손목 각도로 내려가야 손가락이 옆 큐브 사이로 들어간다.
     def choose_drops(self, chosen, occupied, picked):
         home = self.pts.pose('P_BOX1_DROP')
         offsets = self.pts.get('BOX1_DROP_OFFSETS', BOX1_DROP_OFFSETS)
         fixed = [(home[0] + dx, home[1] + dy) for dx, dy in offsets]
-        spots = self.choose_spots(chosen, occupied, self.pts.get('BOX1_CORNER_CUBES'), fixed, picked, '자리')
+        spots = self.choose_spots(chosen, occupied, self.pts.get('BOX1_CORNER_CUBES'), fixed, picked, '자리', rz=home[5])
         if spots is None:
             return None
         drops = []
@@ -335,39 +355,47 @@ class ReturnTray:
 
     # 되돌릴 큐브(keys)마다 상자에 놓을 (x, y, 손목 rz 또는 None, 종류) 를 정한다. 자리가 모자라면 None.
     #   1) 상자 전체에서 큐브와 DROP_CLEAR_MM 넘게 떨어진 넓은 곳 (다음 주문 때 밀지 않고 집을 수 있다)
-    #   2) 모자라면 그 큐브를 집었던 자리 back {key: (x, y, rz)}
-    #   3) 그 자리에도 큐브가 들어와 있으면 놓지 않는다
+    #   2) 모자라면 DROP_CLEAR_MIN_MM 넘게 떨어진 좁은 곳. 손가락이 내려갈 쪽은 DROP_CLEAR_MM 이 비어 있어야 한다 (12/02)
+    #   3) 그래도 모자라면 놓지 않는다
+    #   집었던 자리(back)에는 되돌리지 않는다 (12/02). 누가 상자를 휘저으면 그 자리 주변이 달라져
+    #   집었던 손목 각도로 내려가도 손가락이 옆 큐브에 닿을 수 있다. back 은 부르는 쪽을 그대로 두려고 받기만 한다.
+    #   rz      : 놓을 때의 손목 각도. 손가락이 닫히는 축을 구하는 데 쓴다. GRIP_AXIS_DEG 가 없으면 2) 는 건너뛴다
     #   corners : 상자 모서리에 붙인 큐브 중심 4곳. 없으면 1) 대신 고정 자리 fixed [(x, y)] 중 빈 곳을 쓴다
     #   unit    : 로그에 쓸 이름 ('자리' 또는 '층')
-    # 종류는 'WIDE'(넓은 곳), 'FIXED'(고정 자리), 'BACK'(집었던 자리).
-    def choose_spots(self, keys, occupied, corners, fixed, back, unit):
+    # 종류는 'WIDE'(넓은 곳), 'TIGHT'(좁은 곳), 'FIXED'(고정 자리). 손목 rz 는 늘 None (기본 각도)이다.
+    def choose_spots(self, keys, occupied, corners, fixed, back, unit, rz=None):
         clear = float(self.pts.get('DROP_CLEAR_MM', DROP_CLEAR_MM))
         if corners:
-            wide, kind = widest_spots(corners, occupied, len(keys), clear), 'WIDE'
+            wide = [(p, 'WIDE') for p in widest_spots(corners, occupied, len(keys), clear)]
+            wide += [(p, 'TIGHT') for p in self.tight_spots(corners, list(occupied) + [p for p, _ in wide],
+                                                            len(keys) - len(wide), clear, rz)]
         else:
-            wide, kind = [fixed[n] for n in free_spots(fixed, occupied, clear)], 'FIXED'
+            wide = [(fixed[n], 'FIXED') for n in free_spots(fixed, occupied, clear)]
             self.log('상자 모서리 실측값이 없어 고정 자리 중 빈 곳만 쓴다')
-        # 집었던 자리가 없는 큐브가 넓은 곳을 먼저 받는다
-        order = sorted(range(len(keys)), key=lambda n: keys[n] in back)
-        taken, out = list(occupied), [None] * len(keys)
-        for n in order:
-            key = keys[n]
-            if wide:
-                x, y = wide.pop(0)
-                rz, how = None, kind
-                name = '넓은 빈 곳' if kind == 'WIDE' else '빈 고정 자리'
-                self.log(f'{unit} {key} 큐브 → {name} ({x:.0f}, {y:.0f}), {gap_text(x, y, taken)}')
-            elif key in back and nearest(back[key][0], back[key][1], taken) >= DROP_BACK_CLEAR_MM:
-                x, y, rz = back[key]
-                how = 'BACK'
-                self.log(f'{unit} {key} 큐브 → 집었던 자리 ({x:.0f}, {y:.0f}), {gap_text(x, y, taken)}')
-            else:
-                why = '집었던 자리에 큐브가 있음' if key in back else '집었던 자리를 모름'
-                self.log(f'{unit} {key} 큐브를 놓을 곳이 없음 ({why}) → 회수하지 않음. 상자를 정리하고 다시 한다')
+        taken, out = list(occupied), []
+        for key in keys:
+            if not wide:
+                self.log(f'{unit} {key} 큐브를 놓을 곳이 없음 → 회수하지 않음. 상자를 정리하고 다시 한다')
                 return None
+            (x, y), how = wide.pop(0)
+            name = {'WIDE': '넓은 빈 곳', 'TIGHT': '좁은 빈 곳', 'FIXED': '빈 고정 자리'}[how]
+            self.log(f'{unit} {key} 큐브 → {name} ({x:.0f}, {y:.0f}), {gap_text(x, y, taken)}')
             taken.append((x, y))
-            out[n] = (x, y, rz, how)
+            out.append((x, y, None, how))
         return out
+
+    # 넓은 곳이 모자랄 때 쓰는 좁은 곳을 count 곳까지 고른다 (12/02).
+    # 큐브와 DROP_CLEAR_MIN_MM 넘게 떨어져 있고, 손가락이 닫히는 축 방향으로는 clear [mm] 이 비어 있는 곳이다.
+    # 손목은 돌리지 않는다 (rz 그대로). 손가락 방향 실측값(GRIP_AXIS_DEG)이 없으면 고르지 않는다.
+    def tight_spots(self, corners, occupied, count, clear, rz):
+        low = float(self.pts.get('DROP_CLEAR_MIN_MM', DROP_CLEAR_MIN_MM))
+        grip_axis = self.pts.get('GRIP_AXIS_DEG')
+        if count <= 0 or low >= clear or grip_axis is None or rz is None:
+            return []
+        ref = self.pts.pose('P_BOX2_DROP')[5]
+        axis = finger_axis_deg(float(rz), float(grip_axis), ref, float(self.pts.get('GRIP_TURN_SIGN', 1)))
+        return widest_spots(corners, occupied, count, low,
+                            ok=lambda p, taken: finger_free(p, taken, axis, along=clear))
 
     # 목록의 큐브를 차례로 집어 놓는다. 하나라도 못 잡으면 거기서 멈춘다.
     def return_items(self, items, t0=None):

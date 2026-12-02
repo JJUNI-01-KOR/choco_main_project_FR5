@@ -118,18 +118,16 @@ def test_drops_keep_away_from_cubes_in_the_box():
     assert all((x - cx) ** 2 + (y - cy) ** 2 >= 45.0 ** 2 for x, y in spots for cx, cy in cubes)
 
 
-# 상자가 꽉 차 있으면 나열 때 집었던 자리에, 집었던 손목 각도로 되돌린다.
-def test_full_box_returns_cubes_to_where_they_were_picked():
+# 상자가 꽉 차 있으면 나열 때 집었던 자리가 비어 있어도 거기로 되돌리지 않는다 (12/02).
+def test_full_box_does_not_return_cubes_to_where_they_were_picked():
     pts = Points(POINTS)
     took = packed_box(pts)[10:14]                           # E, 1, D, R 을 집은 자리
     result, _, lines, _ = run(['E', '1', 'D', 'R'], cubes=packed_box(pts, skip=took), spots=took)
-    assert result.ok
-    # 회수 순서는 숫자(1) → D → E → R
-    for line, (x, y) in zip(drops(lines), [took[1], took[2], took[0], took[3]]):
-        assert f'P[{x:.1f}, {y:.1f}, ' in line and ', -93.0] vel' in line
+    assert result.returned.status == NO_SPACE and not result.ok
+    assert not drops(lines)
 
 
-# 집었던 자리까지 막혀 있으면 판의 큐브에 손대지 않고 끝낸다.
+# 상자가 꽉 차 있으면 판의 큐브에 손대지 않고 끝낸다.
 def test_no_place_left_stops_before_moving():
     pts = Points(POINTS)
     cubes = packed_box(pts)
@@ -170,7 +168,7 @@ def test_no_place_after_pick_puts_cube_back_on_the_plate():
     pts = Points(POINTS)
     took = packed_box(pts)[10:14]
     result, _, lines, _ = run(['E', '1', 'D', 'R'], spots=took,
-                              cubes=lambda n: packed_box(pts, skip=took) if n == 1 else packed_box(pts))
+                              cubes=lambda n: [] if n == 1 else packed_box(pts))
     assert result.returned.status == NO_SPACE
     assert result.returned.returned == [] and result.returned.failed_layer == 3
     assert not drops(lines)

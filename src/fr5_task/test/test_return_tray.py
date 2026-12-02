@@ -8,8 +8,8 @@ sys.path.insert(0, os.path.join(HERE, '..'))
 from fr5_task.points import Points                                          # noqa: E402
 from fr5_task.letter_layout import layout                                  # noqa: E402
 from fr5_task.return_tray import (BOX1_DROP_OFFSETS, DROP_APPROACH_DZ,       # noqa: E402
-                                  DROP_CLEAR_MM, GRIP_FAILED, NO_SPACE, NO_VISION, OK, STOPPED,
-                                  ReturnTray, near_rz, nearest)
+                                  DROP_CLEAR_MIN_MM, DROP_CLEAR_MM, GRIP_FAILED, NO_SPACE, NO_VISION, OK, STOPPED,
+                                  ReturnTray, finger_free, near_rz, nearest)
 from fr5_task.robot_io import RobotIO                                       # noqa: E402
 
 POINTS = os.path.join(HERE, '..', 'config', 'points.yaml')
@@ -163,15 +163,12 @@ def test_checked_drop_never_goes_below_tray_pick_height():
     assert tray.drop_pose_at(-200.0, -550.0)[2] == float(pts['Z_TRAY_PICK']) + float(pts['DROP_HEIGHT'])
 
 
-# 상자 2 가 꽉 차 있으면 공급이 집었던 자리(뒤에서부터)로 되돌리고, 그 자리도 막혔으면 움직이지 않는다.
-def test_stack_falls_back_to_pick_history_or_stops():
+# 상자 2 가 꽉 차 있으면 움직이지 않는다. 공급이 집었던 자리가 비어 있어도 거기로 되돌리지 않는다 (12/02).
+def test_stack_stops_when_box_is_full_even_if_picked_spots_are_free():
     tray, pts, lines = make_box2()
     full = [(-71.0 - 40.0 * i, -684.0 + 40.0 * k) for i in range(7) for k in range(7)]
     took = [full[10], full[20]]
-    assert tray.return_stack(2, drop_xy=took, occupied=[c for c in full if c not in took]).ok
-    assert drop_xy_of(lines) == [took[1], took[0]]          # 마지막에 집은 자리부터
-
-    tray, pts, lines = make_box2()
+    assert tray.return_stack(2, drop_xy=took, occupied=[c for c in full if c not in took]).status == NO_SPACE
     assert tray.return_stack(2, drop_xy=took, occupied=full).status == NO_SPACE
     assert not any('dry_run' in line for line in lines)
 
@@ -283,19 +280,17 @@ def test_letters_drop_at_widest_free_spots(tmp_path):
     assert all(xs[1] < x < xs[2] and ys[1] < y < ys[2] for x, y in spots)
 
 
-# 넓은 곳이 없으면 집었던 자리에, 집었던 손목 각도(반 바퀴 가까운 쪽)로 놓는다.
-def test_letters_fall_back_to_picked_spot_with_pick_wrist(tmp_path):
+# 넓은 곳도 좁은 곳도 없으면 집었던 자리가 비어 있어도 거기로 되돌리지 않는다 (12/02).
+def test_letters_do_not_go_back_to_picked_spot(tmp_path):
     tray, pts, lines = make_letters(tmp_path)
     spot = packed_box(pts)[20]
     cubes = packed_box(pts, skip=[spot])
     result = tray.return_letters('RED', only=[1], occupied=cubes, picked={1: (spot[0], spot[1], 165.8)})
-    assert result.ok
-    assert f'P[{spot[0]:.1f}, {spot[1]:.1f}, ' in drop_lines(lines)[0]
-    assert ', -14.2] vel' in drop_lines(lines)[0]           # 165.8 과 손가락 축이 같고, 시험용 P_BOX1_DROP(rz 3.0) 에서 덜 도는 쪽
-    assert any('집었던 자리' in line for line in lines)
+    assert result.status == NO_SPACE
+    assert not any('dry_run' in line for line in lines)
 
 
-# 집었던 자리에도 큐브가 들어와 있거나 집었던 자리를 모르면 움직이지 않고 NO_SPACE 로 끝낸다.
+# 상자가 꽉 차 있으면 집었던 자리를 주든 안 주든 움직이지 않고 NO_SPACE 로 끝낸다.
 def test_letters_stop_when_no_place_is_left(tmp_path):
     tray, pts, lines = make_letters(tmp_path)
     cubes = packed_box(pts)
@@ -390,15 +385,61 @@ def test_drop_held_cube_at_centre_of_free_space_in_box2():
     assert any(f', {z:.1f}, ' in line for line in lines if '놓을 자리:' in line)
 
 
-# 넓은 곳이 없으면 집었던 자리에 도로 놓고, 그것도 안 되거나 카메라 답이 없으면 놓지 않고 상태만 돌려준다.
-def test_drop_held_cube_falls_back_or_reports():
+# 놓을 곳이 없거나 카메라 답이 없으면 놓지 않고 상태만 돌려준다. 집었던 자리가 비어 있어도 같다 (12/02).
+def test_drop_held_cube_reports_when_no_place():
     full = [(-71.0 - 40.0 * i, -684.0 + 40.0 * k) for i in range(7) for k in range(7)]
     spot = full[24]
     tray, pts, lines = make_box2()
-    assert tray.drop_held_in_box2(lambda: [c for c in full if c != spot], back=spot) == OK
-    assert drop_xy_of(lines) == [spot]
-
-    tray, pts, lines = make_box2()
+    assert tray.drop_held_in_box2(lambda: [c for c in full if c != spot], back=spot) == NO_SPACE
     assert tray.drop_held_in_box2(lambda: full, back=spot) == NO_SPACE
     assert tray.drop_held_in_box2(lambda: None, back=spot) == NO_VISION
     assert not any('dry_run' in line for line in lines)
+
+
+# 손가락이 내려갈 자리: 닫히는 축 방향으로는 45 mm, 그 옆으로는 손가락 폭만큼만 비어 있으면 된다.
+def test_finger_free_looks_along_the_closing_axis_only():
+    assert not finger_free((0.0, 0.0), [(40.0, 0.0)], 0.0)       # 축 방향 40 mm: 손가락이 닿는다
+    assert finger_free((0.0, 0.0), [(0.0, 38.0)], 0.0)           # 옆으로 38 mm: 손가락과 상관없다
+    assert finger_free((0.0, 0.0), [(40.0, 0.0)], 90.0)          # 축을 90° 돌리면 반대가 된다
+    assert not finger_free((0.0, 0.0), [(0.0, 38.0)], 90.0)
+    assert finger_free((0.0, 0.0), [(46.0, 0.0)], 0.0)           # 45 mm 넘으면 축 방향도 된다
+
+
+# 상자 2 에 x 방향 줄을 76 mm 간격으로 채운다. 줄 사이 한가운데는 양쪽 줄에서 38 mm 라 45 mm 자리는 없다.
+def rows_76():
+    return [(-71.0 - 30.0 * i, y) for i in range(10) for y in (-684.0, -608.0, -532.0, -456.0)]
+
+
+# 45 mm 자리가 없으면 35 mm 자리를 쓴다. 손가락이 x 방향으로 벌어지면 줄 사이에 들어간다 (12/02).
+def test_stack_uses_tight_spot_when_no_wide_spot():
+    tray, pts, lines = make_box2()
+    cubes = rows_76()
+    assert tray.return_stack(1, occupied=cubes).ok
+    (x, y), = drop_xy_of(lines)
+    assert DROP_CLEAR_MIN_MM <= nearest(x, y, cubes) < DROP_CLEAR_MM
+    assert finger_free((x, y), cubes, float(pts['GRIP_AXIS_DEG']))
+    assert any('좁은 빈 곳' in line for line in lines)
+
+
+# 손가락이 줄 쪽(y 방향)으로 벌어지면 35 mm 자리도 쓰지 않는다. 집었던 자리도 없으니 움직이지 않는다.
+def test_tight_spot_is_skipped_when_fingers_would_hit():
+    tray, pts, lines = make_box2()
+    pts._flat['GRIP_AXIS_DEG'] = 90
+    assert tray.return_stack(1, occupied=rows_76()).status == NO_SPACE
+    assert not any('dry_run' in line for line in lines)
+
+
+# 넓은 곳을 먼저 다 쓰고, 모자란 만큼만 좁은 곳을 쓴다. 맨 아래 줄만 96 mm 띄워 넓은 곳을 조금 만든다.
+def test_wide_spots_first_then_tight_spots():
+    tray, pts, _ = make_box2()
+    cubes = [(x, -436.0 if y == -456.0 else y) for x, y in rows_76()]
+    chosen = tray.choose_spots(list(range(8)), cubes, BOX2, [], {}, '층', rz=pts.pose('P_BOX2_DROP')[5])
+    kinds = [how for _, _, _, how in chosen]
+    assert 'WIDE' in kinds and 'TIGHT' in kinds
+    assert kinds == sorted(kinds, key=lambda k: k != 'WIDE')            # 넓은 곳이 앞에 온다
+    taken = list(cubes)
+    for x, y, rz, how in chosen:
+        gap = nearest(x, y, taken)
+        assert gap >= (DROP_CLEAR_MM if how == 'WIDE' else DROP_CLEAR_MIN_MM)
+        assert rz is None                                               # 손목은 돌리지 않는다
+        taken.append((x, y))
