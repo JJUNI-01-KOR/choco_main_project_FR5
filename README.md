@@ -47,7 +47,7 @@ Isaac Lab 밀기 학습 프로젝트는 별도 저장소에서 관리한다. 이
 
 ```bash
 sudo apt install -y git-lfs && git lfs install    # PC 마다 1회
-git clone https://github.com/unitydt-ros2-class2-2026/choco_main_project_03.git ~/choco_ws
+git clone https://github.com/JJUNI-01-KOR/choco_main_project_FR5.git ~/choco_ws
 cd ~/choco_ws
 ./scripts/setup-git-hooks.sh                      # 클론마다 1회
 ```
@@ -130,11 +130,14 @@ GUI 의 비상 정지 버튼은 어떤 상태에서도 눌린다. 처음 돌리�
 | 토픽 | 방향 | 내용 |
 |---|---|---|
 | `/task/command` | GUI → task_manager | 주문 (글자열, 탑 색 목록) |
-| `/emergency_stop` | GUI → task_manager | 비상 정지 |
+| `/emergency_stop` | GUI → task_manager, conveyor_node | 비상 정지 |
+| `/task/cleanup` · `/task/home` · `/task/gripper_open` | GUI → task_manager | 정리하기(회수), 홈으로, 그리퍼 열기 버튼 |
 | `/task/status` | task_manager → GUI | 상태, 진행 개수, 경고 |
 | `/joint_states` | task_manager → GUI | 관절 각도 + 그리퍼 값 (3D 화면용) |
 | `/task/scan` | task_manager → GUI | 스캔한 큐브 위치 (3D 화면용) |
 | `/task/grip` | task_manager → GUI | 잡힘 판정 |
+| `/conveyor/cmd` | task_manager → conveyor_node | 벨트 가동 `S` · 정지 `X` |
+| `/conveyor/sensor` | conveyor_node → task_manager | 끝단 도착 (아두이노가 센서로 직접 멈춘 뒤 알림) |
 
 로봇, 그리퍼, 카메라는 task_manager 만 쓴다. 컨베이어는 conveyor_node 가 아두이노와 시리얼로 잇는다.
 
@@ -154,11 +157,16 @@ python3 -m pytest src/fr5_gui/test -q
 |---|---|
 | `set_box2_cam.py` | 상자 2 카메라 → 로봇 변환 (`BOX2_CAM_A/T`) |
 | `measure_box2_corners.py` | 상자 2 모서리 (`BOX2_CORNER_CUBES`) |
+| `set_conv_end_target.py` | 벨트 끝 기준 픽셀·mm 환산값·방향 부호 (`CONV_END_TARGET_PX`, `CONV_END_MM_PER_PX`) |
+| `measure_stack_ref.py` | 탑 정렬 보정 기준 (`STACK_REF_CAM_MM`) |
 
 ## 실물 결과
 
 - 12/1: GUI 에서 `RED 3` 을 주문해 사람 손 없이 끝까지 돌았다. 1052초 (이동 속도 상한 15%).
 - 12/2: `PURPLE 3` 주문을 시연했다. 글자 6개와 숫자 3 을 판 1 에 놓고, 보라 3층을 쌓은 뒤 회수했다 (영상 약 21분).
+- 12/3: 3층을 놓을 때 생긴 문제 2건을 고쳤다. 2층 탑 위에 벨트 큐브를 3층으로 놓는 시험에서 확인했다.
+  - 정렬 보정으로 손목 각도가 -180° 를 넘으면 이동이 실패했다 (err 112). 각도를 ±180° 안으로 되돌린다.
+  - 2층 높이가 2 mm 높게 재진 날은 3층 큐브가 떠서 떨어졌다. 놓는 높이를 잰 높이 - 4 mm 로 내렸다 (`STACK_DEPTH_DZ`).
 
 | RED 3 (12/1) | PURPLE 3 글자 (12/2) | PURPLE 3 탑 (12/2) |
 |---|---|---|
