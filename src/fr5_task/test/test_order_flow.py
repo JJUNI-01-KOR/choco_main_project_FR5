@@ -269,8 +269,9 @@ def test_next_layer_uses_measured_tower_height():
         conv._place_on_stack(layer)
     z0 = pts.pose('P_STACK2')[2]
     assert placed_z(lines, 1) == round(z0, 1)
-    assert abs(placed_z(lines, 2) - (z0 + 25.0 - 1.0)) < 0.06          # 잰 25 mm - 누르는 1 mm
-    assert abs(placed_z(lines, 3) - (z0 + 52.0 - 1.0)) < 0.06          # 2층이 52 로 높게 재졌으면 그만큼 위에
+    dz = float(pts.get('STACK_DEPTH_DZ', -1.0))                        # 12/03 부터 points.yaml 값 (-3)
+    assert abs(placed_z(lines, 2) - (z0 + 25.0 + dz)) < 0.06           # 잰 25 mm + STACK_DEPTH_DZ
+    assert abs(placed_z(lines, 3) - (z0 + 52.0 + dz)) < 0.06           # 2층이 52 로 높게 재졌으면 그만큼 위에
     assert any('3층 탑 높이 75 mm' in str(x) for x in lines)
 
 
